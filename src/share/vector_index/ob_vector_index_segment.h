@@ -940,11 +940,20 @@ struct ObVectorIndexSegQueryHandler
       selectivity_(1.0f),
       extra_info_actual_size_(0),
       is_sparse_vector_(false),
+      total_vec_cnt_(0),
       query_vector_(nullptr),
       dim_(0),
       sparse_lens_(nullptr),
       sparse_dims_(nullptr),
       sparse_vals_(nullptr) {}
+
+  static void calc_segment_ef_params(const ObVectorQueryConditions *query_cond,
+                                     int segment_cnt,
+                                     int64_t seg_vec_cnt,
+                                     int64_t total_vec_cnt,
+                                     bool allow_weighted_reduction,
+                                     int64_t &actual_ef_search,
+                                     int64_t &actual_query_limit);
 
   int knn_search(ObVsagQueryResult &result, int segment_cnt = 0);
 
@@ -959,6 +968,7 @@ struct ObVectorIndexSegQueryHandler
   float selectivity_; // optimizer-estimated selectivity for timeout_ms calculation
   int64_t extra_info_actual_size_;
   bool is_sparse_vector_;
+  int64_t total_vec_cnt_;
 
   // for dense vector
   float *query_vector_;

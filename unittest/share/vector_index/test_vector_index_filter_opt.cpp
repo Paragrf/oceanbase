@@ -305,6 +305,97 @@ TEST_F(TestVectorIndexFilterOpt, test_large_k_multi_segment_merge)
   }
 }
 
+TEST_F(TestVectorIndexFilterOpt, test_weighted_segment_ef_params)
+{
+  ObVectorQueryConditions cond;
+  cond.query_limit_ = 5000;
+  cond.ef_search_ = 5000;
+  cond.is_post_with_filter_ = false;
+  cond.distance_threshold_ = FLT_MAX;
+
+  const int64_t base_cnt = 4000000;
+  const int64_t merge_cnt = 135501;
+  const int64_t active_cnt = 1824;
+  const int64_t total_cnt = base_cnt + merge_cnt + active_cnt;
+
+  // 1. Unbalanced 3-segment Top-5000 (Base 4M + Merge 135.5K + Active 1.8K)
+  int64_t ef = 0;
+  int64_t k = 0;
+  ObVectorIndexSegQueryHandler::calc_segment_ef_params(&cond, 3, base_cnt, total_cnt, true, ef, k);
+  ASSERT_EQ(5000, k);
+  ASSERT_EQ(5000, ef);
+
+  ObVectorIndexSegQueryHandler::calc_segment_ef_params(&cond, 3, merge_cnt, total_cnt, true, ef, k);
+  ASSERT_EQ(296, k);
+  ASSERT_EQ(296, ef);
+
+  ObVectorIndexSegQueryHandler::calc_segment_ef_params(&cond, 3, active_cnt, total_cnt, true, ef, k);
+  ASSERT_EQ(32, k);
+  ASSERT_EQ(32, ef);
+
+  // 2. Oversampled ef_search (ef = 2 * K) scales proportionally
+  cond.ef_search_ = 10000;
+  ObVectorIndexSegQueryHandler::calc_segment_ef_params(&cond, 3, merge_cnt, total_cnt, true, ef, k);
+  ASSERT_EQ(296, k);
+  ASSERT_EQ(592, ef);
+  ObVectorIndexSegQueryHandler::calc_segment_ef_params(&cond, 3, active_cnt, total_cnt, true, ef, k);
+  ASSERT_EQ(32, k);
+  ASSERT_EQ(64, ef);
+
+  // 3. Undersampled ef_search (ef < K) never exceeds orig_ef
+  cond.ef_search_ = 100;
+  ObVectorIndexSegQueryHandler::calc_segment_ef_params(&cond, 3, merge_cnt, total_cnt, true, ef, k);
+  ASSERT_EQ(296, k);
+  ASSERT_EQ(100, ef);
+  ObVectorIndexSegQueryHandler::calc_segment_ef_params(&cond, 3, active_cnt, total_cnt, true, ef, k);
+  ASSERT_EQ(32, k);
+  ASSERT_EQ(32, ef);
+
+  // 4. Tiny segment (< 32 rows) clamped to seg_vec_cnt
+  cond.ef_search_ = 5000;
+  ObVectorIndexSegQueryHandler::calc_segment_ef_params(&cond, 3, 10, total_cnt, true, ef, k);
+  ASSERT_EQ(10, k);
+  ASSERT_EQ(10, ef);
+
+  // 5. Equal 3 segments: sum of allocated K exceeds total K
+  int64_t eq_ef = 0;
+  int64_t eq_k = 0;
+  ObVectorIndexSegQueryHandler::calc_segment_ef_params(&cond, 3, 1000000, 3000000, true, eq_ef, eq_k);
+  ASSERT_GT(eq_k * 3, 5000);
+  ASSERT_LT(eq_k, 5000);
+
+  // 6. Guardrails: pre-filter/sparse, post-filter, range threshold, single segment, small K, tiny table
+  ObVectorIndexSegQueryHandler::calc_segment_ef_params(&cond, 3, merge_cnt, total_cnt, false, ef, k);
+  ASSERT_EQ(5000, k);
+  ASSERT_EQ(5000, ef);
+
+  ObVectorIndexSegQueryHandler::calc_segment_ef_params(&cond, 1, merge_cnt, merge_cnt, true, ef, k);
+  ASSERT_EQ(5000, k);
+  ASSERT_EQ(5000, ef);
+
+  ObVectorIndexSegQueryHandler::calc_segment_ef_params(&cond, 3, 2000, 8000, true, ef, k);
+  ASSERT_EQ(5000, k);
+  ASSERT_EQ(5000, ef);
+
+  cond.is_post_with_filter_ = true;
+  ObVectorIndexSegQueryHandler::calc_segment_ef_params(&cond, 3, merge_cnt, total_cnt, true, ef, k);
+  ASSERT_EQ(5000, k);
+  ASSERT_EQ(5000, ef);
+  cond.is_post_with_filter_ = false;
+
+  cond.distance_threshold_ = 0.5f;
+  ObVectorIndexSegQueryHandler::calc_segment_ef_params(&cond, 3, merge_cnt, total_cnt, true, ef, k);
+  ASSERT_EQ(5000, k);
+  ASSERT_EQ(5000, ef);
+  cond.distance_threshold_ = FLT_MAX;
+
+  cond.query_limit_ = 10;
+  cond.ef_search_ = 100;
+  ObVectorIndexSegQueryHandler::calc_segment_ef_params(&cond, 3, merge_cnt, total_cnt, true, ef, k);
+  ASSERT_EQ(10, k);
+  ASSERT_EQ(100, ef);
+}
+
 }  // namespace unittest
 }  // namespace oceanbase
 

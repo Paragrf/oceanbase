@@ -4494,6 +4494,17 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
   }
 
   const int total_segment_cnt = static_cast<int>(ctx->segments_.count());
+  int64_t total_vec_cnt = 0;
+  if (OB_SUCC(ret) && total_segment_cnt > 1) {
+    for (int64_t i = 0; i < total_segment_cnt; ++i) {
+      int64_t seg_vec_cnt = 0;
+      int tmp_ret = ctx->segments_.at(i)->handle_->get_index_number(seg_vec_cnt);
+      if (OB_SUCCESS == tmp_ret && seg_vec_cnt > 0) {
+        total_vec_cnt += seg_vec_cnt;
+      }
+    }
+  }
+  handler.total_vec_cnt_ = total_vec_cnt;
   for (int64_t i = 0; OB_SUCC(ret) && i < total_segment_cnt; ++i) {
     ObVectorIndexSegmentQuerier* segment_querier = ctx->segments_.at(i);
     handler.segment_querier_ = segment_querier;

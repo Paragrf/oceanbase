@@ -6,6 +6,7 @@
 #define USING_LOG_PREFIX SHARE
 
 #include "ob_vector_index_segment.h"
+#include <cmath>
 #include "lib/roaringbitmap/ob_roaringbitmap.h"
 #include "lib/utility/ob_tracepoint.h"
 #include "share/ob_debug_sync.h"
@@ -17,6 +18,7 @@
 
 ERRSIM_POINT_DEF(ERRSIM_VEC_ENABLE_SEARCH_TIMEOUT_MS, "When set, add timeout_ms to VSAG search param to limit search time.");
 ERRSIM_POINT_DEF(ERRSIM_VEC_ENABLE_SEGMENT_EF_REDUCTION, "When set, reduce ef_search proportionally across segments to improve QPS in multi-segment searches.");
+ERRSIM_POINT_DEF(ERRSIM_VEC_DISABLE_SEGMENT_WEIGHTED_SEARCH, "When set, disable weighted per-segment K/ef_search allocation in multi-segment searches.");
 
 namespace oceanbase
 {
@@ -30,24 +32,63 @@ int64_t ObVectorIndexSegmentBuilder::instacnce_cnt_ = 0;
 int64_t ObVecIdxSnapshotData::instacnce_cnt_ = 0;
 int64_t ObVecIdxFrozenData::instacnce_cnt_ = 0;
 
-// Compute actual per-segment ef_search and query_limit when segment ef-reduction is active.
-// When ERRSIM_VEC_ENABLE_SEGMENT_EF_REDUCTION is not set, returns original values unchanged.
-static void calc_segment_ef_params(const ObVectorQueryConditions *query_cond,
-                                   int segment_cnt,
-                                   int64_t &actual_ef_search,
-                                   int64_t &actual_query_limit)
+// Compute actual per-segment ef_search and query_limit.
+// For multi-segment dense KNN queries without pre/post/range filters, allocate per-segment K/ef_search
+// proportionally to segment vector share p_i = seg_vec_cnt / total_vec_cnt with statistical headroom
+// (1.5 * p_i * K + 4 * sqrt(p_i * (1 - p_i) * K)), while keeping dominant segments (p_i >= 0.8) at full K.
+void ObVectorIndexSegQueryHandler::calc_segment_ef_params(
+    const ObVectorQueryConditions *query_cond,
+    int segment_cnt,
+    int64_t seg_vec_cnt,
+    int64_t total_vec_cnt,
+    bool allow_weighted_reduction,
+    int64_t &actual_ef_search,
+    int64_t &actual_query_limit)
 {
-  const int eff_seg = (segment_cnt > 1 && ERRSIM_VEC_ENABLE_SEGMENT_EF_REDUCTION != OB_SUCCESS)
-                      ? segment_cnt : 1;
-  if (eff_seg > 1) {
-    // Distribute query_limit evenly across segments, then apply 2.5x empirical headroom factor.
-    int64_t q = (query_cond->query_limit_ + eff_seg - 1) / eff_seg;
+  const int64_t orig_ef = query_cond->ef_search_;
+  const int64_t orig_k = static_cast<int64_t>(query_cond->query_limit_);
+  actual_ef_search = orig_ef;
+  actual_query_limit = orig_k;
+
+  static const int64_t WEIGHTED_MIN_QUERY_K = 64;
+  static const int64_t WEIGHTED_MIN_SEG_K = 32;
+  static const double WEIGHTED_DOMINANT_RATIO = 0.8;
+
+  const bool enable_weighted =
+      allow_weighted_reduction
+      && segment_cnt > 1
+      && total_vec_cnt > 0
+      && seg_vec_cnt > 0
+      && seg_vec_cnt < total_vec_cnt
+      && orig_k >= WEIGHTED_MIN_QUERY_K
+      && total_vec_cnt > orig_k * 2
+      && !query_cond->is_post_with_filter_
+      && query_cond->distance_threshold_ == FLT_MAX
+      && ERRSIM_VEC_DISABLE_SEGMENT_WEIGHTED_SEARCH == OB_SUCCESS;
+
+  if (enable_weighted) {
+    const double p = static_cast<double>(seg_vec_cnt) / static_cast<double>(total_vec_cnt);
+    if (p < WEIGHTED_DOMINANT_RATIO) {
+      const double mean = p * static_cast<double>(orig_k);
+      const double stddev = std::sqrt(p * (1.0 - p) * static_cast<double>(orig_k));
+      int64_t q = static_cast<int64_t>(std::ceil(mean * 1.5 + 4.0 * stddev));
+      q = MAX(q, WEIGHTED_MIN_SEG_K);
+      q = MIN(q, seg_vec_cnt);
+      q = MIN(q, orig_k);
+      actual_query_limit = q;
+      if (orig_ef > orig_k) {
+        const double ef_scale = static_cast<double>(orig_ef) / static_cast<double>(orig_k);
+        actual_ef_search = MIN(orig_ef, MAX(q, static_cast<int64_t>(std::ceil(static_cast<double>(q) * ef_scale))));
+      } else {
+        actual_ef_search = MIN(orig_ef, q);
+      }
+    }
+  } else if (segment_cnt > 1 && ERRSIM_VEC_ENABLE_SEGMENT_EF_REDUCTION != OB_SUCCESS) {
+    // Legacy uniform split when weighted mode is disabled/inapplicable and legacy errsim is set.
+    int64_t q = (orig_k + segment_cnt - 1) / segment_cnt;
     q = q * 5 / 2;
-    actual_ef_search  = MAX(q, query_cond->ef_search_ / eff_seg);
+    actual_ef_search = MAX(q, orig_ef / segment_cnt);
     actual_query_limit = q;
-  } else {
-    actual_ef_search  = query_cond->ef_search_;
-    actual_query_limit = query_cond->query_limit_;
   }
 }
 
@@ -2230,7 +2271,7 @@ DEF_TO_STRING(ObVectorIndexSegQueryHandler)
   J_OBJ_START();
   J_KV(KP(this), K_(tenant_id), KPC_(segment_querier), KP_(ctx), KP_(query_cond),
        K_(valid_ratio), K_(selectivity), K_(extra_info_actual_size), K_(is_sparse_vector),
-       KP_(query_vector), K_(dim), KP_(sparse_lens), KP_(sparse_dims), KP_(sparse_vals));
+       K_(total_vec_cnt), KP_(query_vector), K_(dim), KP_(sparse_lens), KP_(sparse_dims), KP_(sparse_vals));
   J_OBJ_END();
   return pos;
 }
@@ -2258,14 +2299,16 @@ int ObVectorIndexSegQueryHandler::knn_search(ObVsagQueryResult &result, int segm
     result.mem_ctx_ = segment_querier_->handle_->mem_ctx_;
     int64_t actual_ef_search = 0;
     int64_t actual_query_limit = 0;
-    calc_segment_ef_params(query_cond_, segment_cnt, actual_ef_search, actual_query_limit);
+    const bool allow_weighted_reduction = !is_sparse_vector_ && !ctx_->is_prefilter_valid();
+    calc_segment_ef_params(query_cond_, segment_cnt, vec_cnt, total_vec_cnt_,
+                           allow_weighted_reduction, actual_ef_search, actual_query_limit);
 
     const float timeout_ms = calc_vsag_search_timeout_ms(
         query_cond_->ef_search_, static_cast<double>(selectivity_), segment_cnt);
 
     LOG_TRACE("multi-segment knn_search ef_search adjust",
-      K(segment_cnt), K(query_cond_->ef_search_), K(actual_ef_search),
-      K(actual_query_limit), K(timeout_ms), K(selectivity_));
+      K(segment_cnt), K(vec_cnt), K_(total_vec_cnt), K(query_cond_->ef_search_),
+      K(actual_ef_search), K(actual_query_limit), K(timeout_ms), K(selectivity_));
     if (! query_cond_->is_post_with_filter_) {
       if (is_sparse_vector_) {
         ObCostGuard incr_cost_guard(this, "sparse_pre", query_cond_->ob_sparse_drop_ratio_search_, query_cond_->query_limit_);
