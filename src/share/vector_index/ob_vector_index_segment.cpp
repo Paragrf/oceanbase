@@ -2478,14 +2478,16 @@ int ObVectorIndexSegQueryHandler::brute_force_search_incr_segment(
             segment_querier_->handle_->mem_ctx()->Deallocate(const_cast<float *>(raw_dists));
             LOG_WARN("alloc brute-force pairs failed, fallback to graph search", K(cand_cnt));
           } else {
-            const bool has_null_vids = (ibitmap_card > static_cast<uint64_t>(vec_cnt));
             const float upper_bound = prune_distance_bound_;
             const float lower_bound = query_cond_->last_distance_;
             int64_t keep_cnt = 0;
             for (int64_t j = 0; j < cand_cnt; ++j) {
               const float d = raw_dists[j];
-              if (has_null_vids && d == -1.0f) {
-                continue;
+              if (OB_UNLIKELY(d == -1.0f)) {
+                bool exist = false;
+                if (OB_SUCCESS != segment_querier_->handle_->check_id_exist(cand_vids[j], exist) || !exist) {
+                  continue;
+                }
               }
               if (upper_bound != FLT_MAX && d > upper_bound) {
                 continue;
@@ -2665,10 +2667,58 @@ int ObVectorIndexSegQueryHandler::iterative_pruned_knn_search(
       }
 
       if (OB_SUCC(ret) && OB_NOT_NULL(acc_vids)) {
-        result.vids_ = acc_vids;
-        result.distances_ = acc_dists;
-        result.extra_info_buf_ptr_ = acc_extra;
-        result.total_ = collected;
+        // Multi-round iterative graph expansion may occasionally return a point in a later batch
+        // slightly closer than an earlier batch's tail; restore ascending order if needed for k-way merge.
+        if (round > 0 && collected > 1) {
+          bool need_sort = false;
+          for (int64_t j = 1; j < collected; ++j) {
+            if (acc_dists[j - 1] > acc_dists[j]) {
+              need_sort = true;
+              break;
+            }
+          }
+          if (need_sort) {
+            int64_t *order = static_cast<int64_t *>(ctx_->tmp_allocator_->alloc(sizeof(int64_t) * collected));
+            int64_t *sorted_vids = static_cast<int64_t *>(ctx_->tmp_allocator_->alloc(sizeof(int64_t) * collected));
+            float *sorted_dists = static_cast<float *>(ctx_->tmp_allocator_->alloc(sizeof(float) * collected));
+            char *sorted_extra = (need_extra && OB_NOT_NULL(acc_extra))
+                ? static_cast<char *>(ctx_->tmp_allocator_->alloc(extra_info_actual_size_ * collected))
+                : nullptr;
+            if (OB_ISNULL(order) || OB_ISNULL(sorted_vids) || OB_ISNULL(sorted_dists)
+                || (need_extra && OB_NOT_NULL(acc_extra) && OB_ISNULL(sorted_extra))) {
+              ret = OB_ALLOCATE_MEMORY_FAILED;
+              LOG_WARN("alloc buffers for iterative result sort failed", K(ret), K(collected));
+            } else {
+              for (int64_t j = 0; j < collected; ++j) {
+                order[j] = j;
+              }
+              std::sort(order, order + collected, [acc_dists](int64_t a, int64_t b) {
+                return acc_dists[a] < acc_dists[b];
+              });
+              for (int64_t j = 0; j < collected; ++j) {
+                const int64_t src = order[j];
+                sorted_vids[j] = acc_vids[src];
+                sorted_dists[j] = acc_dists[src];
+                if (OB_NOT_NULL(sorted_extra)) {
+                  MEMCPY(sorted_extra + j * extra_info_actual_size_,
+                         acc_extra + src * extra_info_actual_size_,
+                         extra_info_actual_size_);
+                }
+              }
+              acc_vids = sorted_vids;
+              acc_dists = sorted_dists;
+              if (OB_NOT_NULL(sorted_extra)) {
+                acc_extra = sorted_extra;
+              }
+            }
+          }
+        }
+        if (OB_SUCC(ret)) {
+          result.vids_ = acc_vids;
+          result.distances_ = acc_dists;
+          result.extra_info_buf_ptr_ = acc_extra;
+          result.total_ = collected;
+        }
       }
       LOG_TRACE("iterative pruned knn_search done",
                 K(ret), K(vec_cnt), K_(total_vec_cnt), K_(prune_distance_bound),

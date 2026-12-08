@@ -4473,7 +4473,7 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
     }
   }
 
-  if (OB_SUCC(ret) && !is_sparse_vector && !ctx->is_prefilter_valid()) {
+  if (OB_SUCC(ret) && !is_sparse_vector && !ctx->is_prefilter_valid() && !query_cond->is_post_with_filter_) {
     bool use_ifilter = false;
     bool use_dfilter = false;
     for (int64_t i = 0; i < ctx->segments_.count(); ++i) {
@@ -4697,24 +4697,6 @@ int ObPluginVectorIndexAdaptor::query_next_result(ObVectorQueryAdaptorResultCont
     if (OB_NOT_NULL(ctx->bitmaps_)) {
       if (OB_FAIL(merge_and_generate_bitmap(ctx, *ctx->ifilter_, *ctx->dfilter_))) {
         LOG_WARN("failed to merge and generate bitmap.", K(ret));
-      } else if (!ctx->is_prefilter_valid()) {
-        bool use_ifilter = false;
-        bool use_dfilter = false;
-        for (int64_t i = 0; i < ctx->segments_.count(); ++i) {
-          ObHnswBitmapFilter *f = ctx->segments_.at(i)->filter_;
-          if (f == ctx->ifilter_) {
-            use_ifilter = true;
-          } else if (f == ctx->dfilter_) {
-            use_dfilter = true;
-          }
-        }
-        const int64_t search_budget = OB_MAX(query_cond->ef_search_, static_cast<int64_t>(query_cond->query_limit_));
-        if (use_ifilter && OB_NOT_NULL(ctx->ifilter_)) {
-          ctx->ifilter_->try_convert_roaring_to_byte_array(search_budget);
-        }
-        if (use_dfilter && OB_NOT_NULL(ctx->dfilter_)) {
-          ctx->dfilter_->try_convert_roaring_to_byte_array(search_budget);
-        }
       }
     }
     int64_t *merge_vids = nullptr;
