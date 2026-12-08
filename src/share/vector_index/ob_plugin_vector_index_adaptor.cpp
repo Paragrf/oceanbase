@@ -5917,11 +5917,12 @@ void ObHnswBitmapFilter::try_convert_roaring_to_byte_array(const int64_t search_
         LOG_WARN("alloc dense bitset failed, fallback to roaring bitmap", K(byte_len), K(min_id_), K(max_id_));
       } else {
         MEMSET(buf, 0, byte_len);
+        // Keep ObMallocHookAttrGuard alive across both create and free:
+        // ob_rb_memory_mgr dispatches roaring_malloc/roaring_free to ob_malloc/ob_free
+        // vs ObRbMemMgr (ObVSliceAlloc) based on the thread-local "VIB*" label.
+        lib::ObMallocHookAttrGuard malloc_guard(lib::ObMemAttr(tenant_id_, "VIBitmapADPR"));
         roaring::api::roaring64_iterator_t *it = nullptr;
-        {
-          lib::ObMallocHookAttrGuard malloc_guard(lib::ObMemAttr(tenant_id_, "VIBitmapADPR"));
-          ROARING_TRY_CATCH(it = roaring::api::roaring64_iterator_create(roaring_bitmap_));
-        }
+        ROARING_TRY_CATCH(it = roaring::api::roaring64_iterator_create(roaring_bitmap_));
         if (OB_FAIL(ret) || OB_ISNULL(it)) {
           LOG_WARN("create roaring64 iterator failed, fallback to roaring bitmap", K(ret));
           if (OB_NOT_NULL(it)) {

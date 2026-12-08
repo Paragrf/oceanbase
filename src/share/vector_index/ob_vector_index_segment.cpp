@@ -2420,11 +2420,11 @@ int ObVectorIndexSegQueryHandler::brute_force_search_incr_segment(
           skip_brute_force = true;
           LOG_WARN("alloc cand_vids failed, fallback to graph search", K(ibitmap_card));
         } else {
+          // Keep ObMallocHookAttrGuard alive across both create and free so roaring_malloc
+          // and roaring_free hit the same ob_malloc/ob_free path (label prefix "VIB").
+          lib::ObMallocHookAttrGuard malloc_guard(lib::ObMemAttr(ctx_->tenant_id_, "VIBitmapADPR"));
           roaring::api::roaring64_iterator_t *it = nullptr;
-          {
-            lib::ObMallocHookAttrGuard malloc_guard(lib::ObMemAttr(ctx_->tenant_id_, "VIBitmapADPR"));
-            ROARING_TRY_CATCH(it = roaring::api::roaring64_iterator_create(seg_ibitmap));
-          }
+          ROARING_TRY_CATCH(it = roaring::api::roaring64_iterator_create(seg_ibitmap));
           if (OB_FAIL(ret) || OB_ISNULL(it)) {
             LOG_WARN("create roaring64 iterator failed, fallback to graph search", K(ret));
             if (OB_NOT_NULL(it)) {
