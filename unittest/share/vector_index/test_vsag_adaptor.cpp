@@ -6,6 +6,8 @@
 #define USING_LOG_PREFIX LIB
 
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -1519,6 +1521,134 @@ TEST_F(TestVsagAdaptor, test_fast_filter_equivalence)
   roaring::api::roaring64_bitmap_free(disjoint_rb);
 
   obvsag::delete_index(index_handler);
+  ASSERT_EQ(0, default_allocator.total_);
+}
+
+TEST_F(TestVsagAdaptor, test_base_first_iterative_pruning_uniform_and_skewed)
+{
+  ASSERT_TRUE(obvsag::is_init());
+  const int dim = 32;
+  const int max_degree = 16;
+  const int ef_construction = 100;
+  const int ef_search = 100;
+  const int base_num = 3000;
+  const int incr_num = 500;
+  const int hot_num = 200;
+  const int64_t topk = 100;
+  DefaultVsagAllocator default_allocator;
+
+  obvsag::VectorIndexPtr base_handler = nullptr;
+  obvsag::VectorIndexPtr incr_handler = nullptr;
+  ASSERT_EQ(0, obvsag::create_index(base_handler, obvsag::HNSW_SQ_TYPE, "float32", "l2",
+                                    dim, max_degree, ef_construction, ef_search, &default_allocator));
+  ASSERT_EQ(0, obvsag::create_index(incr_handler, obvsag::HNSW_SQ_TYPE, "float32", "l2",
+                                    dim, max_degree, ef_construction, ef_search, &default_allocator));
+
+  std::mt19937 rng(123);
+  std::uniform_real_distribution<float> dist_base(0.0f, 1.0f);
+  std::uniform_real_distribution<float> dist_hot(4.95f, 5.05f);
+
+  // Base segment: 3000 vectors in [0, 1]^dim
+  std::vector<int64_t> base_ids(base_num);
+  std::vector<float> base_vecs(dim * base_num);
+  for (int i = 0; i < base_num; ++i) {
+    base_ids[i] = 1000 + i;
+    for (int d = 0; d < dim; ++d) {
+      base_vecs[i * dim + d] = dist_base(rng);
+    }
+  }
+  ASSERT_EQ(0, obvsag::build_index(base_handler, base_vecs.data(), base_ids.data(), dim, base_num));
+
+  // Incr segment: 300 random vectors in [0, 1]^dim + 200 hot-topic vectors clustered around 5.0
+  std::vector<int64_t> incr_ids(incr_num);
+  std::vector<float> incr_vecs(dim * incr_num);
+  for (int i = 0; i < incr_num; ++i) {
+    incr_ids[i] = 100000 + i;
+    for (int d = 0; d < dim; ++d) {
+      incr_vecs[i * dim + d] = (i < hot_num) ? dist_hot(rng) : dist_base(rng);
+    }
+  }
+  ASSERT_EQ(0, obvsag::build_index(incr_handler, incr_vecs.data(), incr_ids.data(), dim, incr_num));
+
+  auto run_base_and_iter_incr = [&](std::vector<float> &qvec, int64_t init_batch_k,
+                                    int64_t &rounds_used, std::vector<int64_t> &incr_kept_ids) {
+    // Step 1: Search Base first to obtain d_k
+    const float *b_dist = nullptr;
+    const int64_t *b_ids = nullptr;
+    const char *extra = nullptr;
+    int64_t b_cnt = 0;
+    ASSERT_EQ(0, obvsag::knn_search(base_handler, qvec.data(), dim, topk,
+                                    b_dist, b_ids, b_cnt, ef_search, false, extra));
+    ASSERT_EQ(topk, b_cnt);
+    const float d_k = b_dist[b_cnt - 1];
+    const float relaxed_bound = d_k + 0.12f * std::fabs(d_k) + 1e-4f;
+    default_allocator.Deallocate(const_cast<int64_t *>(b_ids));
+    default_allocator.Deallocate(const_cast<float *>(b_dist));
+
+    // Step 2: Iterative distance-bounded search on Incr segment
+    void *iter_ctx = nullptr;
+    int64_t batch_k = init_batch_k;
+    int64_t collected = 0;
+    rounds_used = 0;
+    incr_kept_ids.clear();
+    while (collected < topk) {
+      const int64_t req_k = std::min(batch_k, topk - collected);
+      const bool is_last = (collected + req_k >= topk);
+      const float *i_dist = nullptr;
+      const int64_t *i_ids = nullptr;
+      int64_t i_cnt = 0;
+      ASSERT_EQ(0, obvsag::knn_search(incr_handler, qvec.data(), dim, req_k,
+                                      i_dist, i_ids, i_cnt, static_cast<int>(std::max<int64_t>(req_k, 32)),
+                                      false, extra, nullptr, false, false, 1.0f, iter_ctx, is_last));
+      ++rounds_used;
+      bool hit_bound = false;
+      for (int64_t j = 0; j < i_cnt; ++j) {
+        if (i_dist[j] <= relaxed_bound) {
+          incr_kept_ids.push_back(i_ids[j]);
+          ++collected;
+        } else {
+          hit_bound = true;
+          break;
+        }
+      }
+      default_allocator.Deallocate(const_cast<int64_t *>(i_ids));
+      default_allocator.Deallocate(const_cast<float *>(i_dist));
+      if (hit_bound || i_cnt < req_k || is_last) {
+        break;
+      }
+      batch_k = std::min(batch_k * 2, topk - collected);
+    }
+    if (iter_ctx != nullptr) {
+      obvsag::delete_iter_ctx(iter_ctx);
+    }
+  };
+
+  // Case A: Uniform query in [0, 1]^dim -> stops early in 1 round
+  {
+    std::vector<float> uniform_q(dim, 0.5f);
+    int64_t rounds = 0;
+    std::vector<int64_t> kept_ids;
+    run_base_and_iter_incr(uniform_q, 32, rounds, kept_ids);
+    ASSERT_EQ(1, rounds);
+    ASSERT_LT(kept_ids.size(), static_cast<size_t>(topk));
+  }
+
+  // Case B: Severely skewed hot-topic query at 5.0 -> expands automatically and retrieves full topk=100
+  {
+    std::vector<float> hot_q(dim, 5.0f);
+    int64_t rounds = 0;
+    std::vector<int64_t> kept_ids;
+    run_base_and_iter_incr(hot_q, 32, rounds, kept_ids);
+    ASSERT_GT(rounds, 1);
+    ASSERT_EQ(static_cast<size_t>(topk), kept_ids.size());
+    for (int64_t vid : kept_ids) {
+      ASSERT_GE(vid, 100000);
+      ASSERT_LT(vid, 100000 + hot_num);
+    }
+  }
+
+  obvsag::delete_index(base_handler);
+  obvsag::delete_index(incr_handler);
   ASSERT_EQ(0, default_allocator.total_);
 }
 

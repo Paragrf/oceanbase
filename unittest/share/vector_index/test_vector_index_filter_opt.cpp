@@ -305,6 +305,63 @@ TEST_F(TestVectorIndexFilterOpt, test_large_k_multi_segment_merge)
   }
 }
 
+TEST_F(TestVectorIndexFilterOpt, test_topk_distance_bound_and_batch_k)
+{
+  ObArenaAllocator alloc(ObMemAttr(TEST_TENANT_ID, "TestDistBnd"));
+  ObTopKDistanceBound bound;
+  ASSERT_EQ(OB_SUCCESS, bound.init(&alloc, 5));
+  ASSERT_TRUE(bound.is_inited());
+  ASSERT_FALSE(bound.has_bound());
+  ASSERT_EQ(FLT_MAX, bound.get_bound());
+
+  // 1. First segment has only 3 results (< K=5) -> still no bound
+  const int64_t seg0_vids[3] = {10, 20, 30};
+  const float seg0_dists[3] = {1.0f, 2.0f, 3.0f};
+  ASSERT_EQ(OB_SUCCESS, bound.update_from_segment(seg0_vids, seg0_dists, 3));
+  ASSERT_FALSE(bound.has_bound());
+
+  // 2. Duplicate vids from another segment do NOT count toward filling K
+  const int64_t dup_vids[2] = {10, 20};
+  const float dup_dists[2] = {0.5f, 0.6f};
+  ASSERT_EQ(OB_SUCCESS, bound.update_from_segment(dup_vids, dup_dists, 2));
+  ASSERT_FALSE(bound.has_bound());
+
+  // 3. Adding 3 more distinct vids fills K=5 -> bound is 5th smallest = 4.0f
+  const int64_t seg1_vids[3] = {40, 50, 60};
+  const float seg1_dists[3] = {1.5f, 4.0f, 5.0f};
+  ASSERT_EQ(OB_SUCCESS, bound.update_from_segment(seg1_vids, seg1_dists, 3));
+  ASSERT_TRUE(bound.has_bound());
+  ASSERT_FLOAT_EQ(4.0f, bound.get_bound());
+
+  // 4. Closer distinct vids tighten bound: top-5 becomes {0.2, 0.8, 1.0, 1.5, 2.0} -> bound = 2.0f
+  const int64_t seg2_vids[3] = {70, 80, 90};
+  const float seg2_dists[3] = {0.2f, 0.8f, 9.0f};
+  ASSERT_EQ(OB_SUCCESS, bound.update_from_segment(seg2_vids, seg2_dists, 3));
+  ASSERT_FLOAT_EQ(2.0f, bound.get_bound());
+
+  // 5. Relaxed distance bound handles positive (L2/Cosine), zero, and negative (IP) distances
+  ASSERT_NEAR(11.2001f, ObTopKDistanceBound::calc_relaxed_bound(10.0f, VIAT_HNSW_SQ), 1e-4f);
+  ASSERT_NEAR(10.01001f, ObTopKDistanceBound::calc_relaxed_bound(10.0f, VIAT_HNSW), 1e-4f);
+  ASSERT_GT(ObTopKDistanceBound::calc_relaxed_bound(0.0f, VIAT_HNSW_SQ), 0.0f);
+  ASSERT_NEAR(-0.7039f, ObTopKDistanceBound::calc_relaxed_bound(-0.8f, VIAT_HNSW_SQ), 1e-4f);
+  ASSERT_GT(ObTopKDistanceBound::calc_relaxed_bound(-0.8f, VIAT_HNSW_SQ), -0.8f);
+
+  // 6. Initial batch_k sizing for iterative distance-bounded search
+  const int64_t total_4m = 4000000 + 135501 + 1824;
+  const int64_t merge_batch = ObTopKDistanceBound::calc_initial_batch_k(135501, total_4m, 5000);
+  ASSERT_GE(merge_batch, 250);
+  ASSERT_LE(merge_batch, 320);
+
+  // Tiny segment clamps to seg_vec_cnt
+  ASSERT_EQ(10, ObTopKDistanceBound::calc_initial_batch_k(10, total_4m, 5000));
+  // Large segment caps initial batch at 512 so expansion happens only when needed
+  ASSERT_EQ(512, ObTopKDistanceBound::calc_initial_batch_k(2000000, 4000000, 5000));
+  // Small K respects query_limit
+  ASSERT_LE(ObTopKDistanceBound::calc_initial_batch_k(50000, 4000000, 100), 100);
+
+  bound.reset();
+}
+
 }  // namespace unittest
 }  // namespace oceanbase
 

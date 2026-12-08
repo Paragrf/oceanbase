@@ -5,8 +5,10 @@
 #ifndef OCEANBASE_SHARE_VECTOR_INDEX_SEGMENT_H_
 #define OCEANBASE_SHARE_VECTOR_INDEX_SEGMENT_H_
 
+#include <float.h>
 #include "roaring/roaring64.h"
 #include "lib/container/ob_se_array.h"
+#include "lib/hash/ob_hashset.h"
 #include "lib/vector/ob_vector_util.h"
 #include "lib/stat/ob_latch_define.h"
 #include "share/vector_index/ob_vector_index_common_define.h"
@@ -929,8 +931,47 @@ struct ObVecIdxFrozenData : public ObVectorIndexDataBase
 };
 typedef ObVectorIndexMemDataHandle<ObVecIdxFrozenData> ObVecIdxFrozenDataHandle;
 
+// Deduplicated running Top-K distance upper bound tracker across segments.
+// Tracks the K-th smallest distance among distinct vids seen so far so subsequent
+// incremental segments can prune candidates farther than relaxed(d_k).
+class ObTopKDistanceBound
+{
+public:
+  ObTopKDistanceBound()
+    : k_(0), heap_size_(0), heap_(nullptr), seen_vids_(), is_inited_(false) {}
+  ~ObTopKDistanceBound() { reset(); }
+
+  int init(ObIAllocator *allocator, int64_t k);
+  void reset();
+  int update_from_segment(const int64_t *vids, const float *dists, int64_t count);
+  bool is_inited() const { return is_inited_; }
+  bool has_bound() const { return is_inited_ && k_ > 0 && heap_size_ >= k_; }
+  float get_bound() const { return has_bound() ? heap_[0] : FLT_MAX; }
+  float get_relaxed_bound(ObVectorIndexAlgorithmType index_type) const
+  {
+    return has_bound() ? calc_relaxed_bound(heap_[0], index_type) : FLT_MAX;
+  }
+
+  static float calc_relaxed_bound(float d_k, ObVectorIndexAlgorithmType index_type);
+  static int64_t calc_initial_batch_k(int64_t seg_vec_cnt, int64_t total_vec_cnt, int64_t query_limit);
+
+private:
+  void sift_up(int64_t idx);
+  void sift_down(int64_t idx);
+
+  int64_t k_;
+  int64_t heap_size_;
+  float *heap_;
+  common::hash::ObHashSet<int64_t, common::hash::NoPthreadDefendMode> seen_vids_;
+  bool is_inited_;
+};
+
 struct ObVectorIndexSegQueryHandler
 {
+  static const int64_t BRUTE_FORCE_SEG_MAX_ROWS = 4096;
+  static const int64_t BRUTE_FORCE_ALWAYS_MAX_ROWS = 512;
+  static const int64_t ITER_PRUNE_MIN_QUERY_K = 64;
+
   ObVectorIndexSegQueryHandler()
     : tenant_id_(OB_INVALID_TENANT_ID),
       segment_querier_(nullptr),
@@ -940,6 +981,9 @@ struct ObVectorIndexSegQueryHandler
       selectivity_(1.0f),
       extra_info_actual_size_(0),
       is_sparse_vector_(false),
+      total_vec_cnt_(0),
+      prune_distance_bound_(FLT_MAX),
+      enable_distance_pruning_(false),
       query_vector_(nullptr),
       dim_(0),
       sparse_lens_(nullptr),
@@ -950,7 +994,20 @@ struct ObVectorIndexSegQueryHandler
 
   DECLARE_TO_STRING;
 
+private:
+  int brute_force_search_incr_segment(ObVsagQueryResult &result,
+                                      int64_t vec_cnt,
+                                      int64_t orig_ef,
+                                      int64_t orig_k,
+                                      bool &handled);
+  int iterative_pruned_knn_search(ObVsagQueryResult &result,
+                                  int64_t vec_cnt,
+                                  int64_t orig_ef,
+                                  int64_t orig_k,
+                                  float timeout_ms,
+                                  bool &handled);
 
+public:
   uint64_t tenant_id_;
   ObVectorIndexSegmentQuerier *segment_querier_;
   ObVectorQueryAdaptorResultContext *ctx_;
@@ -959,6 +1016,9 @@ struct ObVectorIndexSegQueryHandler
   float selectivity_; // optimizer-estimated selectivity for timeout_ms calculation
   int64_t extra_info_actual_size_;
   bool is_sparse_vector_;
+  int64_t total_vec_cnt_;
+  float prune_distance_bound_;
+  bool enable_distance_pruning_;
 
   // for dense vector
   float *query_vector_;
