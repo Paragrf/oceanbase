@@ -339,19 +339,20 @@ TEST_F(TestVectorIndexFilterOpt, test_topk_distance_bound_and_batch_k)
   ASSERT_EQ(OB_SUCCESS, bound.update_from_segment(seg2_vids, seg2_dists, 3));
   ASSERT_FLOAT_EQ(2.0f, bound.get_bound());
 
-  // 5. Relaxed distance bound handles positive (L2/Cosine), zero, and negative (IP) distances
-  ASSERT_NEAR(11.2001f, ObTopKDistanceBound::calc_relaxed_bound(10.0f, VIAT_HNSW_SQ), 1e-4f);
-  ASSERT_NEAR(10.01001f, ObTopKDistanceBound::calc_relaxed_bound(10.0f, VIAT_HNSW), 1e-4f);
-  ASSERT_GT(ObTopKDistanceBound::calc_relaxed_bound(0.0f, VIAT_HNSW_SQ), 0.0f);
-  ASSERT_NEAR(-0.7039f, ObTopKDistanceBound::calc_relaxed_bound(-0.8f, VIAT_HNSW_SQ), 1e-4f);
-  ASSERT_GT(ObTopKDistanceBound::calc_relaxed_bound(-0.8f, VIAT_HNSW_SQ), -0.8f);
+  // 5. Exact distance bound handles positive (L2/Cosine), zero, and negative (IP) distances losslessly
+  ASSERT_FLOAT_EQ(10.0f, ObTopKDistanceBound::calc_relaxed_bound(10.0f, VIAT_HNSW_SQ));
+  ASSERT_FLOAT_EQ(10.0f, ObTopKDistanceBound::calc_relaxed_bound(10.0f, VIAT_HNSW));
+  ASSERT_FLOAT_EQ(0.0f, ObTopKDistanceBound::calc_relaxed_bound(0.0f, VIAT_HNSW_SQ));
+  ASSERT_FLOAT_EQ(-0.8f, ObTopKDistanceBound::calc_relaxed_bound(-0.8f, VIAT_HNSW_SQ));
 
-  // 6. Initial batch_k sizing for iterative distance-bounded search
+  // 6. Initial batch_k sizing for single-shot + overflow escalation distance-bounded search
   const int64_t total_4m = 4000000 + 135501 + 1824;
   const int64_t merge_batch = ObTopKDistanceBound::calc_initial_batch_k(135501, total_4m, 5000);
-  ASSERT_GE(merge_batch, 250);
+  ASSERT_GE(merge_batch, 270);
   ASSERT_LE(merge_batch, 320);
 
+  // Small active segment clamps to MIN_INIT_BATCH_K = 32
+  ASSERT_EQ(32, ObTopKDistanceBound::calc_initial_batch_k(1824, total_4m, 5000));
   // Tiny segment clamps to seg_vec_cnt
   ASSERT_EQ(10, ObTopKDistanceBound::calc_initial_batch_k(10, total_4m, 5000));
   // Large segment caps initial batch at 512 so expansion happens only when needed

@@ -2335,18 +2335,18 @@ int ObTopKDistanceBound::update_from_segment(const int64_t *vids, const float *d
 
 float ObTopKDistanceBound::calc_relaxed_bound(float d_k, ObVectorIndexAlgorithmType index_type)
 {
-  // Universal relaxation formula covering L2 (>=0), Cosine ([0,2]), and IP (may be negative):
-  //   relaxed = d_k + (alpha - 1.0) * |d_k| + eps
-  // SQ8 segments have independent per-segment quantization scales, so give 12% headroom.
-  const float alpha = (index_type == VIAT_HNSW_SQ) ? 1.12f : 1.001f;
-  const float eps = (index_type == VIAT_HNSW_SQ) ? 1e-4f : 1e-5f;
-  return d_k + (alpha - 1.0f) * std::fabs(d_k) + eps;
+  // Exact d_k upper bound: callers already exclude VIAT_HNSW_BQ and is_post_with_filter_,
+  // so sort_merge_delta_and_snap_vids merges directly on segment distances without FP32 rerank.
+  // Any incremental candidate with dist > d_k cannot enter final Top-K, while ties (dist == d_k)
+  // are preserved by std::upper_bound / strict `>` checks.
+  UNUSED(index_type);
+  return d_k;
 }
 
 int64_t ObTopKDistanceBound::calc_initial_batch_k(
     int64_t seg_vec_cnt, int64_t total_vec_cnt, int64_t query_limit)
 {
-  static const int64_t MIN_INIT_BATCH_K = 64;
+  static const int64_t MIN_INIT_BATCH_K = 32;
   static const int64_t MAX_INIT_BATCH_K = 512;
   int64_t batch_k = query_limit;
   if (seg_vec_cnt > 0 && total_vec_cnt > 0 && query_limit > 0) {
@@ -2358,7 +2358,7 @@ int64_t ObTopKDistanceBound::calc_initial_batch_k(
     }
     const double mean = p * static_cast<double>(query_limit);
     const double stddev = std::sqrt(p * (1.0 - p) * static_cast<double>(query_limit));
-    batch_k = static_cast<int64_t>(std::ceil(mean * 1.5 + 3.0 * stddev));
+    batch_k = static_cast<int64_t>(std::ceil(mean * 1.5 + 4.0 * stddev));
     batch_k = MAX(batch_k, MIN_INIT_BATCH_K);
     batch_k = MIN(batch_k, MAX_INIT_BATCH_K);
     batch_k = MIN(batch_k, query_limit);
@@ -2391,6 +2391,11 @@ int ObVectorIndexSegQueryHandler::brute_force_search_incr_segment(
 {
   int ret = OB_SUCCESS;
   handled = false;
+  // Cap brute-force scan payload at ~1 MB of FP32 floats (dim-aware) so high-dim segments
+  // (e.g. dim=2560, 1824 rows = 18.7 MB) stay on fast single-shot HNSW instead of linear scan.
+  static const int64_t BRUTE_FORCE_MAX_FLOATS = 256 * 1024;
+  const int64_t dim_max_rows = (dim_ > 0) ? (BRUTE_FORCE_MAX_FLOATS / dim_) : BRUTE_FORCE_SEG_MAX_ROWS;
+  const int64_t eff_max_rows = MIN(BRUTE_FORCE_SEG_MAX_ROWS, dim_max_rows);
   if (!enable_distance_pruning_
       || ERRSIM_VEC_DISABLE_DISTANCE_PRUNING != OB_SUCCESS
       || is_sparse_vector_
@@ -2401,7 +2406,7 @@ int ObVectorIndexSegQueryHandler::brute_force_search_incr_segment(
       || OB_ISNULL(segment_querier_->handle_->ibitmap_->insert_bitmap_)
       || (OB_NOT_NULL(segment_querier_->filter_) && segment_querier_->filter_->is_range_filter())
       || vec_cnt <= 0
-      || vec_cnt > BRUTE_FORCE_SEG_MAX_ROWS
+      || vec_cnt > eff_max_rows
       || (vec_cnt > BRUTE_FORCE_ALWAYS_MAX_ROWS && vec_cnt > orig_ef * 2)) {
     // not eligible for SIMD brute-force
   } else {
@@ -2425,7 +2430,7 @@ int ObVectorIndexSegQueryHandler::brute_force_search_incr_segment(
         if (ibitmap_card == 0) {
           result.total_ = 0;
           handled = true;
-        } else if (ibitmap_card > static_cast<uint64_t>(BRUTE_FORCE_SEG_MAX_ROWS)) {
+        } else if (ibitmap_card > static_cast<uint64_t>(eff_max_rows)) {
           skip_brute_force = true;
         } else if (OB_ISNULL(cand_vids = static_cast<int64_t *>(
                        ctx_->tmp_allocator_->alloc(sizeof(int64_t) * ibitmap_card)))) {
@@ -2586,186 +2591,283 @@ int ObVectorIndexSegQueryHandler::iterative_pruned_knn_search(
       || vec_cnt <= 0) {
     // not eligible for distance-bounded iterative search
   } else {
-    int64_t batch_k = ObTopKDistanceBound::calc_initial_batch_k(vec_cnt, total_vec_cnt_, orig_k);
-    if (batch_k >= orig_k) {
+    const int64_t init_batch_k = ObTopKDistanceBound::calc_initial_batch_k(vec_cnt, total_vec_cnt_, orig_k);
+    if (init_batch_k >= orig_k) {
       // initial batch already covers full K, use normal single-shot search
     } else {
       handled = true;
       ObVecPruneProfStats *prof_stats = get_tl_vec_prune_prof_stats();
       const int64_t iter_start_us = OB_NOT_NULL(prof_stats) ? ObTimeUtility::fast_current_time() : 0;
-      const int64_t init_batch_k = batch_k;
       int64_t iter_sort_us = 0;
-      void *iter_ctx = nullptr;
-      int64_t *acc_vids = nullptr;
-      float *acc_dists = nullptr;
-      char *acc_extra = nullptr;
-      int64_t collected = 0;
-      int64_t round = 0;
+      int64_t total_rounds = 0;
       const bool need_extra = (query_cond_->extra_column_count_ > 0 && extra_info_actual_size_ > 0);
       const double ef_scale = (orig_ef > orig_k)
           ? (static_cast<double>(orig_ef) / static_cast<double>(orig_k)) : 1.0;
-
-      while (OB_SUCC(ret) && collected < orig_k) {
-        const int64_t req_k = MIN(batch_k, orig_k - collected);
-        const bool is_last = (collected + req_k >= orig_k);
-        int64_t req_ef = req_k;
+      auto calc_req_ef = [orig_ef, orig_k, ef_scale](int64_t req_k) -> int64_t {
         if (orig_ef > orig_k) {
-          req_ef = MIN(orig_ef, MAX(req_k, static_cast<int64_t>(std::ceil(static_cast<double>(req_k) * ef_scale))));
+          return MIN(orig_ef, MAX(req_k, static_cast<int64_t>(std::ceil(static_cast<double>(req_k) * ef_scale))));
         } else {
-          req_ef = MIN(orig_ef, MAX(req_k, MIN(orig_ef, static_cast<int64_t>(64))));
+          return MIN(orig_ef, MAX(req_k, MIN(orig_ef, static_cast<int64_t>(32))));
         }
+      };
 
+      // Round 0: fast non-iterative single-shot search (avoids VSAG IteratorContext alloc/copy/teardown
+      // on the 99%+ common case where init_batch_k already crosses prune_distance_bound_).
+      bool need_escalate = false;
+      {
+        const int64_t init_ef = calc_req_ef(init_batch_k);
         const float *b_dists = nullptr;
         const int64_t *b_ids = nullptr;
         const char *b_extra = nullptr;
         int64_t b_size = 0;
+        ++total_rounds;
         if (OB_FAIL(obvectorutil::knn_search(segment_querier_->handle_->index_,
             query_vector_,
             dim_,
-            req_k,
+            init_batch_k,
             b_dists,
             b_ids,
             b_extra,
             b_size,
-            req_ef,
+            init_ef,
             segment_querier_->filter_,
             segment_querier_->reverse_filter_,
             segment_querier_->is_extra_info_filter(),
             valid_ratio_,
             &ctx_->search_allocator_,
             query_cond_->extra_column_count_ > 0,
-            iter_ctx,
-            is_last,
+            query_cond_->distance_threshold_,
             timeout_ms,
             query_cond_->last_distance_))) {
-          LOG_WARN("iterative pruned knn_search failed", K(ret), K(round), K(req_k), K(req_ef));
+          LOG_WARN("single-shot pruned knn_search failed", K(ret), K(init_batch_k), K(init_ef));
         } else if (b_size <= 0) {
-          break;
+          result.total_ = 0;
         } else {
           const bool hit_bound = (b_dists[b_size - 1] > prune_distance_bound_);
-          int64_t keep = b_size;
-          if (hit_bound) {
-            keep = static_cast<int64_t>(
-                std::upper_bound(b_dists, b_dists + b_size, prune_distance_bound_) - b_dists);
-          }
-
-          if (round == 0 && (hit_bound || b_size < req_k || is_last)) {
-            // Zero-copy fast path: single round satisfied distance bound or exhausted segment
+          if (hit_bound || b_size < init_batch_k || (!segment_querier_->is_incr_ && b_size >= vec_cnt)) {
+            const int64_t keep = hit_bound
+                ? static_cast<int64_t>(
+                      std::upper_bound(b_dists, b_dists + b_size, prune_distance_bound_) - b_dists)
+                : b_size;
             result.vids_ = b_ids;
             result.distances_ = b_dists;
             result.extra_info_buf_ptr_ = b_extra;
             result.total_ = keep;
-            break;
-          }
-
-          if (OB_ISNULL(acc_vids)) {
-            acc_vids = static_cast<int64_t *>(ctx_->tmp_allocator_->alloc(sizeof(int64_t) * orig_k));
-            acc_dists = static_cast<float *>(ctx_->tmp_allocator_->alloc(sizeof(float) * orig_k));
-            if (need_extra) {
-              acc_extra = static_cast<char *>(
-                  ctx_->tmp_allocator_->alloc(static_cast<int64_t>(extra_info_actual_size_) * orig_k));
-            }
-            if (OB_ISNULL(acc_vids) || OB_ISNULL(acc_dists) || (need_extra && OB_ISNULL(acc_extra))) {
-              ret = OB_ALLOCATE_MEMORY_FAILED;
-              LOG_WARN("alloc iterative pruned result buffers failed", K(ret), K(orig_k));
-            }
-          }
-
-          if (OB_SUCC(ret) && keep > 0) {
-            MEMCPY(acc_vids + collected, b_ids, sizeof(int64_t) * keep);
-            MEMCPY(acc_dists + collected, b_dists, sizeof(float) * keep);
-            if (need_extra && OB_NOT_NULL(b_extra)) {
-              MEMCPY(acc_extra + collected * extra_info_actual_size_,
-                     b_extra,
-                     extra_info_actual_size_ * keep);
-            }
-            collected += keep;
-          }
-
-          if (OB_SUCC(ret)) {
-            if (hit_bound || b_size < req_k || is_last) {
-              break;
-            }
-            batch_k = MIN(batch_k * 2, orig_k - collected);
-            ++round;
+          } else {
+            need_escalate = true;
           }
         }
       }
 
-      if (OB_NOT_NULL(iter_ctx)) {
-        obvectorutil::delete_iter_ctx(iter_ctx);
-        iter_ctx = nullptr;
-      }
-
-      if (OB_SUCC(ret) && OB_NOT_NULL(acc_vids)) {
-        // Multi-round iterative graph expansion may occasionally return a point in a later batch
-        // slightly closer than an earlier batch's tail; restore ascending order if needed for k-way merge.
-        if (round > 0 && collected > 1) {
-          bool need_sort = false;
-          for (int64_t j = 1; j < collected; ++j) {
-            if (acc_dists[j - 1] > acc_dists[j]) {
-              need_sort = true;
-              break;
-            }
+      // Overflow escalation: all init_batch_k hits were <= prune_distance_bound_ (skewed / hot-topic segment).
+      if (OB_SUCC(ret) && need_escalate) {
+        int64_t batch_k = MIN(init_batch_k * 2, orig_k);
+        if (batch_k >= orig_k) {
+          // Single non-iterative fallback at full orig_k without IteratorContext overhead.
+          const float *b_dists = nullptr;
+          const int64_t *b_ids = nullptr;
+          const char *b_extra = nullptr;
+          int64_t b_size = 0;
+          ++total_rounds;
+          if (OB_FAIL(obvectorutil::knn_search(segment_querier_->handle_->index_,
+              query_vector_,
+              dim_,
+              orig_k,
+              b_dists,
+              b_ids,
+              b_extra,
+              b_size,
+              orig_ef,
+              segment_querier_->filter_,
+              segment_querier_->reverse_filter_,
+              segment_querier_->is_extra_info_filter(),
+              valid_ratio_,
+              &ctx_->search_allocator_,
+              query_cond_->extra_column_count_ > 0,
+              query_cond_->distance_threshold_,
+              timeout_ms,
+              query_cond_->last_distance_))) {
+            LOG_WARN("escalated full pruned knn_search failed", K(ret), K(orig_k), K(orig_ef));
+          } else if (b_size <= 0) {
+            result.total_ = 0;
+          } else {
+            const bool hit_bound = (b_dists[b_size - 1] > prune_distance_bound_);
+            const int64_t keep = hit_bound
+                ? static_cast<int64_t>(
+                      std::upper_bound(b_dists, b_dists + b_size, prune_distance_bound_) - b_dists)
+                : b_size;
+            result.vids_ = b_ids;
+            result.distances_ = b_dists;
+            result.extra_info_buf_ptr_ = b_extra;
+            result.total_ = keep;
           }
-          if (need_sort) {
-            const int64_t sort_start_us = OB_NOT_NULL(prof_stats) ? ObTimeUtility::fast_current_time() : 0;
-            int64_t *order = static_cast<int64_t *>(ctx_->tmp_allocator_->alloc(sizeof(int64_t) * collected));
-            int64_t *sorted_vids = static_cast<int64_t *>(ctx_->tmp_allocator_->alloc(sizeof(int64_t) * collected));
-            float *sorted_dists = static_cast<float *>(ctx_->tmp_allocator_->alloc(sizeof(float) * collected));
-            char *sorted_extra = (need_extra && OB_NOT_NULL(acc_extra))
-                ? static_cast<char *>(ctx_->tmp_allocator_->alloc(extra_info_actual_size_ * collected))
-                : nullptr;
-            if (OB_ISNULL(order) || OB_ISNULL(sorted_vids) || OB_ISNULL(sorted_dists)
-                || (need_extra && OB_NOT_NULL(acc_extra) && OB_ISNULL(sorted_extra))) {
-              ret = OB_ALLOCATE_MEMORY_FAILED;
-              LOG_WARN("alloc buffers for iterative result sort failed", K(ret), K(collected));
+        } else {
+          void *iter_ctx = nullptr;
+          int64_t *acc_vids = nullptr;
+          float *acc_dists = nullptr;
+          char *acc_extra = nullptr;
+          int64_t collected = 0;
+          int64_t esc_round = 0;
+
+          while (OB_SUCC(ret) && collected < orig_k) {
+            const int64_t req_k = MIN(batch_k, orig_k - collected);
+            const bool is_last = (collected + req_k >= orig_k);
+            const int64_t req_ef = calc_req_ef(req_k);
+
+            const float *b_dists = nullptr;
+            const int64_t *b_ids = nullptr;
+            const char *b_extra = nullptr;
+            int64_t b_size = 0;
+            ++total_rounds;
+            if (OB_FAIL(obvectorutil::knn_search(segment_querier_->handle_->index_,
+                query_vector_,
+                dim_,
+                req_k,
+                b_dists,
+                b_ids,
+                b_extra,
+                b_size,
+                req_ef,
+                segment_querier_->filter_,
+                segment_querier_->reverse_filter_,
+                segment_querier_->is_extra_info_filter(),
+                valid_ratio_,
+                &ctx_->search_allocator_,
+                query_cond_->extra_column_count_ > 0,
+                iter_ctx,
+                is_last,
+                timeout_ms,
+                query_cond_->last_distance_))) {
+              LOG_WARN("iterative pruned knn_search failed", K(ret), K(esc_round), K(req_k), K(req_ef));
+            } else if (b_size <= 0) {
+              break;
             } else {
-              for (int64_t j = 0; j < collected; ++j) {
-                order[j] = j;
+              const bool hit_bound = (b_dists[b_size - 1] > prune_distance_bound_);
+              int64_t keep = b_size;
+              if (hit_bound) {
+                keep = static_cast<int64_t>(
+                    std::upper_bound(b_dists, b_dists + b_size, prune_distance_bound_) - b_dists);
               }
-              std::sort(order, order + collected, [acc_dists](int64_t a, int64_t b) {
-                return acc_dists[a] < acc_dists[b];
-              });
-              for (int64_t j = 0; j < collected; ++j) {
-                const int64_t src = order[j];
-                sorted_vids[j] = acc_vids[src];
-                sorted_dists[j] = acc_dists[src];
-                if (OB_NOT_NULL(sorted_extra)) {
-                  MEMCPY(sorted_extra + j * extra_info_actual_size_,
-                         acc_extra + src * extra_info_actual_size_,
-                         extra_info_actual_size_);
+
+              if (esc_round == 0 && (hit_bound || b_size < req_k || is_last)) {
+                result.vids_ = b_ids;
+                result.distances_ = b_dists;
+                result.extra_info_buf_ptr_ = b_extra;
+                result.total_ = keep;
+                break;
+              }
+
+              if (OB_ISNULL(acc_vids)) {
+                acc_vids = static_cast<int64_t *>(ctx_->tmp_allocator_->alloc(sizeof(int64_t) * orig_k));
+                acc_dists = static_cast<float *>(ctx_->tmp_allocator_->alloc(sizeof(float) * orig_k));
+                if (need_extra) {
+                  acc_extra = static_cast<char *>(
+                      ctx_->tmp_allocator_->alloc(static_cast<int64_t>(extra_info_actual_size_) * orig_k));
+                }
+                if (OB_ISNULL(acc_vids) || OB_ISNULL(acc_dists) || (need_extra && OB_ISNULL(acc_extra))) {
+                  ret = OB_ALLOCATE_MEMORY_FAILED;
+                  LOG_WARN("alloc iterative pruned result buffers failed", K(ret), K(orig_k));
                 }
               }
-              acc_vids = sorted_vids;
-              acc_dists = sorted_dists;
-              if (OB_NOT_NULL(sorted_extra)) {
-                acc_extra = sorted_extra;
+
+              if (OB_SUCC(ret) && keep > 0) {
+                MEMCPY(acc_vids + collected, b_ids, sizeof(int64_t) * keep);
+                MEMCPY(acc_dists + collected, b_dists, sizeof(float) * keep);
+                if (need_extra && OB_NOT_NULL(b_extra)) {
+                  MEMCPY(acc_extra + collected * extra_info_actual_size_,
+                         b_extra,
+                         extra_info_actual_size_ * keep);
+                }
+                collected += keep;
+              }
+
+              if (OB_SUCC(ret)) {
+                if (hit_bound || b_size < req_k || is_last) {
+                  break;
+                }
+                batch_k = MIN(batch_k * 2, orig_k - collected);
+                ++esc_round;
               }
             }
-            if (OB_NOT_NULL(prof_stats)) {
-              iter_sort_us = ObTimeUtility::fast_current_time() - sort_start_us;
+          }
+
+          if (OB_NOT_NULL(iter_ctx)) {
+            obvectorutil::delete_iter_ctx(iter_ctx);
+            iter_ctx = nullptr;
+          }
+
+          if (OB_SUCC(ret) && OB_NOT_NULL(acc_vids)) {
+            // Multi-round iterative graph expansion may occasionally return a point in a later batch
+            // slightly closer than an earlier batch's tail; restore ascending order if needed for k-way merge.
+            if (esc_round > 0 && collected > 1) {
+              bool need_sort = false;
+              for (int64_t j = 1; j < collected; ++j) {
+                if (acc_dists[j - 1] > acc_dists[j]) {
+                  need_sort = true;
+                  break;
+                }
+              }
+              if (need_sort) {
+                const int64_t sort_start_us = OB_NOT_NULL(prof_stats) ? ObTimeUtility::fast_current_time() : 0;
+                int64_t *order = static_cast<int64_t *>(ctx_->tmp_allocator_->alloc(sizeof(int64_t) * collected));
+                int64_t *sorted_vids = static_cast<int64_t *>(ctx_->tmp_allocator_->alloc(sizeof(int64_t) * collected));
+                float *sorted_dists = static_cast<float *>(ctx_->tmp_allocator_->alloc(sizeof(float) * collected));
+                char *sorted_extra = (need_extra && OB_NOT_NULL(acc_extra))
+                    ? static_cast<char *>(ctx_->tmp_allocator_->alloc(extra_info_actual_size_ * collected))
+                    : nullptr;
+                if (OB_ISNULL(order) || OB_ISNULL(sorted_vids) || OB_ISNULL(sorted_dists)
+                    || (need_extra && OB_NOT_NULL(acc_extra) && OB_ISNULL(sorted_extra))) {
+                  ret = OB_ALLOCATE_MEMORY_FAILED;
+                  LOG_WARN("alloc buffers for iterative result sort failed", K(ret), K(collected));
+                } else {
+                  for (int64_t j = 0; j < collected; ++j) {
+                    order[j] = j;
+                  }
+                  std::sort(order, order + collected, [acc_dists](int64_t a, int64_t b) {
+                    return acc_dists[a] < acc_dists[b];
+                  });
+                  for (int64_t j = 0; j < collected; ++j) {
+                    const int64_t src = order[j];
+                    sorted_vids[j] = acc_vids[src];
+                    sorted_dists[j] = acc_dists[src];
+                    if (OB_NOT_NULL(sorted_extra)) {
+                      MEMCPY(sorted_extra + j * extra_info_actual_size_,
+                             acc_extra + src * extra_info_actual_size_,
+                             extra_info_actual_size_);
+                    }
+                  }
+                  acc_vids = sorted_vids;
+                  acc_dists = sorted_dists;
+                  if (OB_NOT_NULL(sorted_extra)) {
+                    acc_extra = sorted_extra;
+                  }
+                }
+                if (OB_NOT_NULL(prof_stats)) {
+                  iter_sort_us = ObTimeUtility::fast_current_time() - sort_start_us;
+                }
+              }
+            }
+            if (OB_SUCC(ret)) {
+              result.vids_ = acc_vids;
+              result.distances_ = acc_dists;
+              result.extra_info_buf_ptr_ = acc_extra;
+              result.total_ = collected;
             }
           }
         }
-        if (OB_SUCC(ret)) {
-          result.vids_ = acc_vids;
-          result.distances_ = acc_dists;
-          result.extra_info_buf_ptr_ = acc_extra;
-          result.total_ = collected;
-        }
       }
+
       if (OB_NOT_NULL(prof_stats)) {
         prof_stats->iter_seg_cnt_++;
         prof_stats->iter_us_ += ObTimeUtility::fast_current_time() - iter_start_us;
-        prof_stats->iter_rounds_ += (round + 1);
+        prof_stats->iter_rounds_ += total_rounds;
         prof_stats->iter_init_bk_ = init_batch_k;
         prof_stats->iter_out_cnt_ += result.total_;
         prof_stats->iter_sort_us_ += iter_sort_us;
       }
       LOG_TRACE("iterative pruned knn_search done",
                 K(ret), K(vec_cnt), K_(total_vec_cnt), K_(prune_distance_bound),
-                K(round), "result_total", result.total_);
+                K(total_rounds), "result_total", result.total_);
     }
   }
   return ret;

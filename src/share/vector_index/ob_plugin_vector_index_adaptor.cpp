@@ -4514,6 +4514,8 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
 
   ObTopKDistanceBound dist_bound;
   int64_t total_vec_cnt = 0;
+  float fast_dk = FLT_MAX;
+  bool has_fast_dk = false;
   if (can_distance_prune) {
     const int64_t prep_start_us = ObTimeUtility::fast_current_time();
     ObSEArray<int64_t, 8> seg_vec_cnts;
@@ -4543,22 +4545,21 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
         ctx->segments_.at(j + 1) = key_seg;
         seg_vec_cnts.at(j + 1) = key_cnt;
       }
-      if (OB_FAIL(dist_bound.init(ctx->tmp_allocator_, static_cast<int64_t>(query_cond->query_limit_)))) {
-        LOG_WARN("init dist_bound failed, continue without distance pruning", K(ret));
-        ret = OB_SUCCESS;
-      }
     }
     prof_stats.prep_us_ = ObTimeUtility::fast_current_time() - prep_start_us;
   }
 
   handler.total_vec_cnt_ = total_vec_cnt;
-  handler.enable_distance_pruning_ = can_distance_prune && dist_bound.is_inited();
+  handler.enable_distance_pruning_ = OB_SUCC(ret) && can_distance_prune;
   ObVecPruneProfGuard prof_guard(handler.enable_distance_pruning_ ? &prof_stats : nullptr);
   for (int64_t i = 0; OB_SUCC(ret) && i < total_segment_cnt; ++i) {
     ObVectorIndexSegmentQuerier* segment_querier = ctx->segments_.at(i);
     handler.segment_querier_ = segment_querier;
+    const float cur_dk = has_fast_dk ? fast_dk : dist_bound.get_bound();
     handler.prune_distance_bound_ =
-        handler.enable_distance_pruning_ ? dist_bound.get_relaxed_bound(algo_type) : FLT_MAX;
+        (handler.enable_distance_pruning_ && cur_dk != FLT_MAX)
+        ? ObTopKDistanceBound::calc_relaxed_bound(cur_dk, algo_type)
+        : FLT_MAX;
     ObVsagQueryResult *res = nullptr;
     if (nullptr != segment_querier->filter_) {
       segment_querier->filter_->segment_handle_ = segment_querier->handle_;
@@ -4569,13 +4570,28 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
     } else if (OB_FAIL(handler.knn_search(*res, total_segment_cnt))) {
       LOG_WARN("knn search snap fail", K(ret));
     } else if (res->total_ > 0) {
-      if (handler.enable_distance_pruning_) {
-        const int64_t bnd_start_us = ObTimeUtility::fast_current_time();
-        int tmp_ret = dist_bound.update_from_segment(res->vids_, res->distances_, res->total_);
-        prof_stats.bound_update_us_ += ObTimeUtility::fast_current_time() - bnd_start_us;
-        if (OB_SUCCESS != tmp_ret) {
-          LOG_WARN("update dist_bound failed, disable pruning for remaining segments", K(tmp_ret));
-          handler.enable_distance_pruning_ = false;
+      if (handler.enable_distance_pruning_ && !has_fast_dk) {
+        const int64_t q_limit = static_cast<int64_t>(query_cond->query_limit_);
+        if (!dist_bound.is_inited() && q_limit > 0 && OB_NOT_NULL(res->distances_) && res->total_ >= q_limit) {
+          // O(1) Base-full fast path: a single segment already returned K distinct valid vids
+          // sorted ascending by distance, so res->distances_[K - 1] is a valid lossless upper bound
+          // on global d_k without building a K-sized ObHashSet + max-heap.
+          fast_dk = res->distances_[q_limit - 1];
+          has_fast_dk = true;
+        } else {
+          const int64_t bnd_start_us = ObTimeUtility::fast_current_time();
+          int tmp_ret = OB_SUCCESS;
+          if (!dist_bound.is_inited()) {
+            tmp_ret = dist_bound.init(ctx->tmp_allocator_, q_limit);
+          }
+          if (OB_SUCCESS == tmp_ret) {
+            tmp_ret = dist_bound.update_from_segment(res->vids_, res->distances_, res->total_);
+          }
+          prof_stats.bound_update_us_ += ObTimeUtility::fast_current_time() - bnd_start_us;
+          if (OB_SUCCESS != tmp_ret) {
+            LOG_WARN("update dist_bound failed, disable pruning for remaining segments", K(tmp_ret));
+            handler.enable_distance_pruning_ = false;
+          }
         }
       }
       if (OB_FAIL(result_list.push_back(res))) {
@@ -4652,8 +4668,10 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
       }
       if (is_sample || is_slow) {
         const char *prof_tag = is_sample ? "sample" : "slow";
-        const float dk = dist_bound.get_bound();
-        const float rbound = dist_bound.get_relaxed_bound(algo_type);
+        const float dk = has_fast_dk ? fast_dk : dist_bound.get_bound();
+        const float rbound = (dk != FLT_MAX)
+            ? ObTopKDistanceBound::calc_relaxed_bound(dk, algo_type)
+            : FLT_MAX;
         LOG_INFO("[VEC_PRUNE_PROF]",
                  KCSTRING(prof_tag),
                  K(total_segment_cnt),
