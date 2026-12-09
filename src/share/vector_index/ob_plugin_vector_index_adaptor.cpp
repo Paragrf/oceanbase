@@ -6,6 +6,7 @@
 #define USING_LOG_PREFIX SHARE
 
 #include "ob_plugin_vector_index_adaptor.h"
+#include "ob_vec_prune_prof.h"
 #include "storage/ob_storage_rpc.h"
 #include "storage/access/ob_table_scan_iterator.h"
 #include "share/vector_index/ob_vector_index_util.h"
@@ -4473,7 +4474,10 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
     }
   }
 
+  ObVecPruneProfStats prof_stats;
+  const int64_t prof_total_start_us = ObTimeUtility::fast_current_time();
   if (OB_SUCC(ret) && !is_sparse_vector && !ctx->is_prefilter_valid() && !query_cond->is_post_with_filter_) {
+    const int64_t conv_start_us = ObTimeUtility::fast_current_time();
     bool use_ifilter = false;
     bool use_dfilter = false;
     for (int64_t i = 0; i < ctx->segments_.count(); ++i) {
@@ -4491,6 +4495,7 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
     if (use_dfilter && OB_NOT_NULL(ctx->dfilter_)) {
       ctx->dfilter_->try_convert_roaring_to_byte_array(search_budget);
     }
+    prof_stats.bitmap_conv_us_ = ObTimeUtility::fast_current_time() - conv_start_us;
   }
 
   const int total_segment_cnt = static_cast<int>(ctx->segments_.count());
@@ -4510,6 +4515,7 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
   ObTopKDistanceBound dist_bound;
   int64_t total_vec_cnt = 0;
   if (can_distance_prune) {
+    const int64_t prep_start_us = ObTimeUtility::fast_current_time();
     ObSEArray<int64_t, 8> seg_vec_cnts;
     for (int64_t i = 0; OB_SUCC(ret) && i < total_segment_cnt; ++i) {
       int64_t seg_vec_cnt = 0;
@@ -4542,10 +4548,12 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
         ret = OB_SUCCESS;
       }
     }
+    prof_stats.prep_us_ = ObTimeUtility::fast_current_time() - prep_start_us;
   }
 
   handler.total_vec_cnt_ = total_vec_cnt;
   handler.enable_distance_pruning_ = can_distance_prune && dist_bound.is_inited();
+  ObVecPruneProfGuard prof_guard(handler.enable_distance_pruning_ ? &prof_stats : nullptr);
   for (int64_t i = 0; OB_SUCC(ret) && i < total_segment_cnt; ++i) {
     ObVectorIndexSegmentQuerier* segment_querier = ctx->segments_.at(i);
     handler.segment_querier_ = segment_querier;
@@ -4562,7 +4570,9 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
       LOG_WARN("knn search snap fail", K(ret));
     } else if (res->total_ > 0) {
       if (handler.enable_distance_pruning_) {
+        const int64_t bnd_start_us = ObTimeUtility::fast_current_time();
         int tmp_ret = dist_bound.update_from_segment(res->vids_, res->distances_, res->total_);
+        prof_stats.bound_update_us_ += ObTimeUtility::fast_current_time() - bnd_start_us;
         if (OB_SUCCESS != tmp_ret) {
           LOG_WARN("update dist_bound failed, disable pruning for remaining segments", K(tmp_ret));
           handler.enable_distance_pruning_ = false;
@@ -4614,6 +4624,7 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
       }
     }
 
+    const int64_t merge_start_us = ObTimeUtility::fast_current_time();
     if (OB_FAIL(ret)) {
     } else if (index_type == VIAT_HNSW_BQ) {
       if (OB_FAIL(ObPluginVectorIndexHelper::driect_merge_delta_and_snap_vids(
@@ -4623,6 +4634,47 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
     } else if (OB_FAIL(ObPluginVectorIndexHelper::sort_merge_delta_and_snap_vids(
         result_list, max_res_cnt, actual_res_cnt, merge_vids, merge_distance, merge_extra_info_ptr))) {
       LOG_WARN("failed to merge delta and snap vids.", K(ret));
+    }
+    prof_stats.merge_us_ = ObTimeUtility::fast_current_time() - merge_start_us;
+
+    if (OB_SUCC(ret) && can_distance_prune) {
+      const int64_t now_us = ObTimeUtility::fast_current_time();
+      const int64_t total_us = now_us - prof_total_start_us;
+      static int64_t sample_seq = 0;
+      static int64_t last_slow_log_us = 0;
+      const bool is_sample = ((ATOMIC_AAF(&sample_seq, 1) & 0xFF) == 0);
+      bool is_slow = false;
+      if (!is_sample && total_us >= 100000) {
+        int64_t prev_ts = ATOMIC_LOAD(&last_slow_log_us);
+        if (now_us - prev_ts >= 200000 && ATOMIC_BCAS(&last_slow_log_us, prev_ts, now_us)) {
+          is_slow = true;
+        }
+      }
+      if (is_sample || is_slow) {
+        const char *prof_tag = is_sample ? "sample" : "slow";
+        const float dk = dist_bound.get_bound();
+        const float rbound = dist_bound.get_relaxed_bound(algo_type);
+        LOG_INFO("[VEC_PRUNE_PROF]",
+                 KCSTRING(prof_tag),
+                 K(total_segment_cnt),
+                 "k", query_cond->query_limit_,
+                 K(dim),
+                 K(total_us),
+                 "conv_us", prof_stats.bitmap_conv_us_,
+                 "prep_us", prof_stats.prep_us_,
+                 "base_us", prof_stats.base_us_,
+                 "bnd_upd_us", prof_stats.bound_update_us_,
+                 K(dk),
+                 K(rbound),
+                 "iter_us", prof_stats.iter_us_,
+                 "iter_rounds", prof_stats.iter_rounds_,
+                 "iter_out", prof_stats.iter_out_cnt_,
+                 "iter_sort_us", prof_stats.iter_sort_us_,
+                 "bf_us", prof_stats.bf_us_,
+                 "bf_calc_us", prof_stats.bf_calc_us_,
+                 "bf_cand", prof_stats.bf_cand_cnt_,
+                 "merge_us", prof_stats.merge_us_);
+      }
     }
 
     if (OB_FAIL(ret)) {

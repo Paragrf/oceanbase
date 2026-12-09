@@ -6,6 +6,7 @@
 #define USING_LOG_PREFIX SHARE
 
 #include "ob_vector_index_segment.h"
+#include "ob_vec_prune_prof.h"
 #include <algorithm>
 #include <cmath>
 #include "lib/roaringbitmap/ob_roaringbitmap.h"
@@ -32,6 +33,12 @@ int64_t ObVecIdxVBitmapData::instacnce_cnt_ = 0;
 int64_t ObVectorIndexSegmentBuilder::instacnce_cnt_ = 0;
 int64_t ObVecIdxSnapshotData::instacnce_cnt_ = 0;
 int64_t ObVecIdxFrozenData::instacnce_cnt_ = 0;
+
+ObVecPruneProfStats *&get_tl_vec_prune_prof_stats()
+{
+  static thread_local ObVecPruneProfStats *tl_stats = nullptr;
+  return tl_stats;
+}
 
 // Compute actual per-segment ef_search and query_limit when segment ef-reduction is active.
 // When ERRSIM_VEC_ENABLE_SEGMENT_EF_REDUCTION is not set, returns original values unchanged.
@@ -2398,11 +2405,16 @@ int ObVectorIndexSegQueryHandler::brute_force_search_incr_segment(
       || (vec_cnt > BRUTE_FORCE_ALWAYS_MAX_ROWS && vec_cnt > orig_ef * 2)) {
     // not eligible for SIMD brute-force
   } else {
+    ObVecPruneProfStats *prof_stats = get_tl_vec_prune_prof_stats();
+    const int64_t bf_start_us = OB_NOT_NULL(prof_stats) ? ObTimeUtility::fast_current_time() : 0;
+    int64_t bf_lock_us = 0;
+    int64_t bf_calc_us = 0;
     int64_t *cand_vids = nullptr;
     int64_t cand_cnt = 0;
     uint64_t ibitmap_card = 0;
     bool skip_brute_force = false;
     {
+      const int64_t lock_start_us = OB_NOT_NULL(prof_stats) ? ObTimeUtility::fast_current_time() : 0;
       TCRLockGuard lock_guard(segment_querier_->handle_->ibitmap_->rwlock_);
       roaring::api::roaring64_bitmap_t *seg_ibitmap =
           ATOMIC_LOAD(&(segment_querier_->handle_->ibitmap_->insert_bitmap_));
@@ -2451,6 +2463,9 @@ int ObVectorIndexSegQueryHandler::brute_force_search_incr_segment(
           }
         }
       }
+      if (OB_NOT_NULL(prof_stats)) {
+        bf_lock_us = ObTimeUtility::fast_current_time() - lock_start_us;
+      }
     }
 
     if (OB_SUCC(ret) && !handled && !skip_brute_force) {
@@ -2459,8 +2474,12 @@ int ObVectorIndexSegQueryHandler::brute_force_search_incr_segment(
         handled = true;
       } else {
         const float *raw_dists = nullptr;
+        const int64_t calc_start_us = OB_NOT_NULL(prof_stats) ? ObTimeUtility::fast_current_time() : 0;
         int calc_ret = segment_querier_->handle_->cal_distance_by_id(
             query_vector_, cand_vids, cand_cnt, raw_dists);
+        if (OB_NOT_NULL(prof_stats)) {
+          bf_calc_us = ObTimeUtility::fast_current_time() - calc_start_us;
+        }
         if (OB_SUCCESS != calc_ret || OB_ISNULL(raw_dists)) {
           LOG_WARN("cal_distance_by_id failed in tiny incr brute-force, fallback to graph search",
                    K(calc_ret), K(cand_cnt));
@@ -2536,6 +2555,14 @@ int ObVectorIndexSegQueryHandler::brute_force_search_incr_segment(
         }
       }
     }
+    if (handled && OB_NOT_NULL(prof_stats)) {
+      prof_stats->bf_seg_cnt_++;
+      prof_stats->bf_us_ += ObTimeUtility::fast_current_time() - bf_start_us;
+      prof_stats->bf_lock_us_ += bf_lock_us;
+      prof_stats->bf_calc_us_ += bf_calc_us;
+      prof_stats->bf_cand_cnt_ += cand_cnt;
+      prof_stats->bf_out_cnt_ += result.total_;
+    }
   }
   return ret;
 }
@@ -2564,6 +2591,10 @@ int ObVectorIndexSegQueryHandler::iterative_pruned_knn_search(
       // initial batch already covers full K, use normal single-shot search
     } else {
       handled = true;
+      ObVecPruneProfStats *prof_stats = get_tl_vec_prune_prof_stats();
+      const int64_t iter_start_us = OB_NOT_NULL(prof_stats) ? ObTimeUtility::fast_current_time() : 0;
+      const int64_t init_batch_k = batch_k;
+      int64_t iter_sort_us = 0;
       void *iter_ctx = nullptr;
       int64_t *acc_vids = nullptr;
       float *acc_dists = nullptr;
@@ -2678,6 +2709,7 @@ int ObVectorIndexSegQueryHandler::iterative_pruned_knn_search(
             }
           }
           if (need_sort) {
+            const int64_t sort_start_us = OB_NOT_NULL(prof_stats) ? ObTimeUtility::fast_current_time() : 0;
             int64_t *order = static_cast<int64_t *>(ctx_->tmp_allocator_->alloc(sizeof(int64_t) * collected));
             int64_t *sorted_vids = static_cast<int64_t *>(ctx_->tmp_allocator_->alloc(sizeof(int64_t) * collected));
             float *sorted_dists = static_cast<float *>(ctx_->tmp_allocator_->alloc(sizeof(float) * collected));
@@ -2711,6 +2743,9 @@ int ObVectorIndexSegQueryHandler::iterative_pruned_knn_search(
                 acc_extra = sorted_extra;
               }
             }
+            if (OB_NOT_NULL(prof_stats)) {
+              iter_sort_us = ObTimeUtility::fast_current_time() - sort_start_us;
+            }
           }
         }
         if (OB_SUCC(ret)) {
@@ -2719,6 +2754,14 @@ int ObVectorIndexSegQueryHandler::iterative_pruned_knn_search(
           result.extra_info_buf_ptr_ = acc_extra;
           result.total_ = collected;
         }
+      }
+      if (OB_NOT_NULL(prof_stats)) {
+        prof_stats->iter_seg_cnt_++;
+        prof_stats->iter_us_ += ObTimeUtility::fast_current_time() - iter_start_us;
+        prof_stats->iter_rounds_ += (round + 1);
+        prof_stats->iter_init_bk_ = init_batch_k;
+        prof_stats->iter_out_cnt_ += result.total_;
+        prof_stats->iter_sort_us_ += iter_sort_us;
       }
       LOG_TRACE("iterative pruned knn_search done",
                 K(ret), K(vec_cnt), K_(total_vec_cnt), K_(prune_distance_bound),
@@ -2792,6 +2835,8 @@ int ObVectorIndexSegQueryHandler::knn_search(ObVsagQueryResult &result, int segm
         } else if (OB_FAIL(iterative_pruned_knn_search(result, vec_cnt, actual_ef_search, actual_query_limit, timeout_ms, handled))) {
           LOG_WARN("iterative pruned knn search failed.", K(ret));
         } else if (!handled) {
+          ObVecPruneProfStats *prof_stats = get_tl_vec_prune_prof_stats();
+          const int64_t seg_start_us = OB_NOT_NULL(prof_stats) ? ObTimeUtility::fast_current_time() : 0;
           ObCostGuard dense_cost_guard(this, "pre", actual_ef_search, actual_query_limit);
           if (OB_FAIL(obvectorutil::knn_search(segment_querier_->handle_->index_,
             query_vector_,
@@ -2812,6 +2857,14 @@ int ObVectorIndexSegQueryHandler::knn_search(ObVsagQueryResult &result, int segm
             timeout_ms,
             query_cond_->last_distance_))) {
             LOG_WARN("knn search dense vector failed.", K(ret));
+          } else if (OB_NOT_NULL(prof_stats)) {
+            const int64_t elapsed = ObTimeUtility::fast_current_time() - seg_start_us;
+            if (prune_distance_bound_ == FLT_MAX && prof_stats->base_us_ == 0) {
+              prof_stats->base_us_ = elapsed;
+              prof_stats->base_cnt_ = result.total_;
+            } else {
+              prof_stats->other_seg_us_ += elapsed;
+            }
           }
         }
       }
