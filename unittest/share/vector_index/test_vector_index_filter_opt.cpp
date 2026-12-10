@@ -345,22 +345,20 @@ TEST_F(TestVectorIndexFilterOpt, test_topk_distance_bound_and_batch_k)
   ASSERT_FLOAT_EQ(0.0f, ObTopKDistanceBound::calc_relaxed_bound(0.0f, VIAT_HNSW_SQ));
   ASSERT_FLOAT_EQ(-0.8f, ObTopKDistanceBound::calc_relaxed_bound(-0.8f, VIAT_HNSW_SQ));
 
-  // 6. Initial batch_k sizing for single-shot + overflow escalation distance-bounded search
-  const int64_t total_4m = 4000000 + 135501 + 1824;
-  const int64_t merge_batch = ObTopKDistanceBound::calc_initial_batch_k(135501, total_4m, 5000);
-  ASSERT_GE(merge_batch, 270);
-  ASSERT_LE(merge_batch, 320);
-
-  // Small active segment clamps to MIN_INIT_BATCH_K = 32
-  ASSERT_EQ(32, ObTopKDistanceBound::calc_initial_batch_k(1824, total_4m, 5000));
-  // Tiny segment clamps to seg_vec_cnt
-  ASSERT_EQ(10, ObTopKDistanceBound::calc_initial_batch_k(10, total_4m, 5000));
-  // Large segment caps initial batch at 512 so expansion happens only when needed
-  ASSERT_EQ(512, ObTopKDistanceBound::calc_initial_batch_k(2000000, 4000000, 5000));
-  // Small K respects query_limit
-  ASSERT_LE(ObTopKDistanceBound::calc_initial_batch_k(50000, 4000000, 100), 100);
-
   bound.reset();
+}
+
+TEST_F(TestVectorIndexFilterOpt, initial_batch_k_uses_poisson_quantile)
+{
+  const int64_t total = 4000000;
+  ASSERT_EQ(198, ObTopKDistanceBound::calc_initial_batch_k(120000, total, 5000));
+  ASSERT_EQ(226, ObTopKDistanceBound::calc_initial_batch_k(120001, total, 5000));
+  ASSERT_EQ(46, ObTopKDistanceBound::calc_initial_batch_k(20000, total, 5000));
+  ASSERT_EQ(3, ObTopKDistanceBound::calc_initial_batch_k(3, total, 5000));
+  ASSERT_EQ(2688, ObTopKDistanceBound::calc_initial_batch_k(2000000, total, 5000));
+  ASSERT_EQ(5000, ObTopKDistanceBound::calc_initial_batch_k(3800000, total, 5000));
+  ASSERT_EQ(100, ObTopKDistanceBound::calc_initial_batch_k(6000, 6000, 100));
+  ASSERT_EQ(5000, ObTopKDistanceBound::calc_initial_batch_k(120000, 0, 5000));
 }
 
 }  // namespace unittest

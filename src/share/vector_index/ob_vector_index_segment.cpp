@@ -24,6 +24,16 @@ ERRSIM_POINT_DEF(ERRSIM_VEC_DISABLE_DISTANCE_PRUNING, "When set, disable base-fi
 
 namespace oceanbase
 {
+#ifndef OB_BUILD_CDC_DISABLE_VSAG
+namespace common
+{
+namespace obvsag
+{
+int64_t get_hnsw_ef_construction(VectorIndexPtr index_handler);
+}
+}
+#endif
+
 namespace share
 {
 
@@ -2346,28 +2356,41 @@ float ObTopKDistanceBound::calc_relaxed_bound(float d_k, ObVectorIndexAlgorithmT
 int64_t ObTopKDistanceBound::calc_initial_batch_k(
     int64_t seg_vec_cnt, int64_t total_vec_cnt, int64_t query_limit)
 {
-  static const int64_t MIN_INIT_BATCH_K = 32;
-  static const int64_t MAX_INIT_BATCH_K = 512;
-  int64_t batch_k = query_limit;
-  if (seg_vec_cnt > 0 && total_vec_cnt > 0 && query_limit > 0) {
-    double p = static_cast<double>(seg_vec_cnt) / static_cast<double>(total_vec_cnt);
-    if (p < 0.0) {
-      p = 0.0;
-    } else if (p > 1.0) {
-      p = 1.0;
-    }
-    const double mean = p * static_cast<double>(query_limit);
-    const double stddev = std::sqrt(p * (1.0 - p) * static_cast<double>(query_limit));
-    batch_k = static_cast<int64_t>(std::ceil(mean * 1.5 + 4.0 * stddev));
-    batch_k = MAX(batch_k, MIN_INIT_BATCH_K);
-    batch_k = MIN(batch_k, MAX_INIT_BATCH_K);
-    batch_k = MIN(batch_k, query_limit);
-    batch_k = MIN(batch_k, seg_vec_cnt);
-    if (batch_k <= 0) {
-      batch_k = 1;
-    }
+  struct PoissonQuantile
+  {
+    double mean_;
+    int64_t count_;
+  };
+  // Precompute the 99.99th percentile of Poisson(mean). Round mean up to the
+  // next table entry to leave sufficient headroom between tabulated values.
+  static constexpr PoissonQuantile quantiles[] = {
+    {0.25, 4}, {0.5, 5}, {1, 6}, {2, 9},
+    {3, 11}, {4, 13}, {5, 15}, {6, 17},
+    {8, 20}, {10, 24}, {12, 27}, {15, 31},
+    {20, 39}, {25, 46}, {30, 52}, {40, 66},
+    {50, 78}, {60, 91}, {75, 109}, {90, 127},
+    {100, 139}, {125, 169}, {150, 198}, {175, 226},
+    {200, 255}, {225, 283}, {250, 311}, {275, 339},
+    {300, 367}, {350, 422}, {400, 476}, {450, 531},
+    {500, 585}, {550, 639}, {600, 693}, {650, 747},
+    {700, 801}, {800, 907}, {900, 1014}, {1000, 1120},
+    {1100, 1225}, {1250, 1384}, {1500, 1646}, {1750, 1908},
+    {2000, 2168}, {2250, 2429}, {2500, 2688}, {2750, 2947},
+    {3000, 3206}, {3500, 3722}, {4000, 4237}, {4500, 4752},
+    {5000, 5265}, {5500, 5778}, {6000, 6290}, {7000, 7313},
+    {8000, 8335}, {9000, 9355}, {10000, 10374}, {12000, 12410},
+    {14000, 14442}, {16384, 16862},
+  };
+
+  if (seg_vec_cnt <= 0 || total_vec_cnt <= 0 || query_limit <= 0) {
+    return query_limit;
   }
-  return batch_k;
+  const double mean = static_cast<double>(query_limit) * std::min(seg_vec_cnt, total_vec_cnt) / total_vec_cnt;
+  const auto *end = quantiles + ARRAYSIZEOF(quantiles);
+  const auto *entry = std::lower_bound(quantiles, end, mean,
+      [](const PoissonQuantile &quantile, double value) { return quantile.mean_ < value; });
+  const int64_t poisson_k = entry == end ? query_limit : entry->count_;
+  return std::min({query_limit, seg_vec_cnt, poisson_k});
 }
 
 DEF_TO_STRING(ObVectorIndexSegQueryHandler)
@@ -2572,6 +2595,31 @@ int ObVectorIndexSegQueryHandler::brute_force_search_incr_segment(
   return ret;
 }
 
+static int64_t get_pruned_search_base_ef(
+    const ObVectorQueryConditions &query_cond, common::obvsag::VectorIndexPtr index)
+{
+  constexpr int64_t DEFAULT_HNSW_EF_SEARCH = 64; // SYS_VAR_OB_HNSW_EF_SEARCH
+  if (query_cond.n_candidate_ > 0) {
+    // Dense HNSW stores the statement's explicit candidate floor here, including ef=64.
+    return query_cond.n_candidate_;
+  } else if (query_cond.ef_search_ != DEFAULT_HNSW_EF_SEARCH) {
+    return query_cond.ef_search_;
+  }
+#ifndef OB_BUILD_CDC_DISABLE_VSAG
+  const int64_t ef_construction = common::obvsag::get_hnsw_ef_construction(index);
+  return ef_construction > 0 ? ef_construction : query_cond.ef_search_;
+#else
+  UNUSED(index);
+  return query_cond.ef_search_;
+#endif
+}
+
+static int64_t calc_pruned_search_ef(int64_t k, int64_t ef_search)
+{
+  const int64_t MIN_EF_SEARCH = 256;
+  return std::max({ef_search, 2 * k, MIN_EF_SEARCH});
+}
+
 int ObVectorIndexSegQueryHandler::iterative_pruned_knn_search(
     ObVsagQueryResult &result,
     int64_t vec_cnt,
@@ -2591,7 +2639,11 @@ int ObVectorIndexSegQueryHandler::iterative_pruned_knn_search(
       || vec_cnt <= 0) {
     // not eligible for distance-bounded iterative search
   } else {
-    const int64_t init_batch_k = ObTopKDistanceBound::calc_initial_batch_k(vec_cnt, total_vec_cnt_, orig_k);
+    const int64_t base_ef = get_pruned_search_base_ef(*query_cond_, segment_querier_->handle_->index_);
+    const int64_t poisson_k = ObTopKDistanceBound::calc_initial_batch_k(vec_cnt, total_vec_cnt_, orig_k);
+    const int64_t init_batch_k = total_vec_cnt_ > 0
+        ? std::min({orig_k, vec_cnt, std::max(base_ef, poisson_k)})
+        : orig_k;
     if (init_batch_k >= orig_k) {
       // initial batch already covers full K, use normal single-shot search
     } else {
@@ -2601,21 +2653,11 @@ int ObVectorIndexSegQueryHandler::iterative_pruned_knn_search(
       int64_t iter_sort_us = 0;
       int64_t total_rounds = 0;
       const bool need_extra = (query_cond_->extra_column_count_ > 0 && extra_info_actual_size_ > 0);
-      const double ef_scale = (orig_ef > orig_k)
-          ? (static_cast<double>(orig_ef) / static_cast<double>(orig_k)) : 1.0;
-      auto calc_req_ef = [orig_ef, orig_k, ef_scale](int64_t req_k) -> int64_t {
-        if (orig_ef > orig_k) {
-          return MIN(orig_ef, MAX(req_k, static_cast<int64_t>(std::ceil(static_cast<double>(req_k) * ef_scale))));
-        } else {
-          return MIN(orig_ef, MAX(req_k, MIN(orig_ef, static_cast<int64_t>(32))));
-        }
-      };
-
       // Round 0: fast non-iterative single-shot search (avoids VSAG IteratorContext alloc/copy/teardown
       // on the 99%+ common case where init_batch_k already crosses prune_distance_bound_).
       bool need_escalate = false;
       {
-        const int64_t init_ef = calc_req_ef(init_batch_k);
+        const int64_t init_ef = std::max(base_ef, init_batch_k);
         const float *b_dists = nullptr;
         const int64_t *b_ids = nullptr;
         const char *b_extra = nullptr;
@@ -2664,6 +2706,7 @@ int ObVectorIndexSegQueryHandler::iterative_pruned_knn_search(
         int64_t batch_k = MIN(init_batch_k * 2, orig_k);
         if (batch_k >= orig_k) {
           // Single non-iterative fallback at full orig_k without IteratorContext overhead.
+          const int64_t full_ef = calc_pruned_search_ef(orig_k, std::max(base_ef, orig_ef));
           const float *b_dists = nullptr;
           const int64_t *b_ids = nullptr;
           const char *b_extra = nullptr;
@@ -2677,7 +2720,7 @@ int ObVectorIndexSegQueryHandler::iterative_pruned_knn_search(
               b_ids,
               b_extra,
               b_size,
-              orig_ef,
+              full_ef,
               segment_querier_->filter_,
               segment_querier_->reverse_filter_,
               segment_querier_->is_extra_info_filter(),
@@ -2687,7 +2730,7 @@ int ObVectorIndexSegQueryHandler::iterative_pruned_knn_search(
               query_cond_->distance_threshold_,
               timeout_ms,
               query_cond_->last_distance_))) {
-            LOG_WARN("escalated full pruned knn_search failed", K(ret), K(orig_k), K(orig_ef));
+            LOG_WARN("escalated full pruned knn_search failed", K(ret), K(orig_k), K(full_ef));
           } else if (b_size <= 0) {
             result.total_ = 0;
           } else {
@@ -2702,6 +2745,7 @@ int ObVectorIndexSegQueryHandler::iterative_pruned_knn_search(
             result.total_ = keep;
           }
         } else {
+          const double ef_scale = static_cast<double>(orig_ef) / static_cast<double>(orig_k);
           void *iter_ctx = nullptr;
           int64_t *acc_vids = nullptr;
           float *acc_dists = nullptr;
@@ -2712,7 +2756,8 @@ int ObVectorIndexSegQueryHandler::iterative_pruned_knn_search(
           while (OB_SUCC(ret) && collected < orig_k) {
             const int64_t req_k = MIN(batch_k, orig_k - collected);
             const bool is_last = (collected + req_k >= orig_k);
-            const int64_t req_ef = calc_req_ef(req_k);
+            const int64_t scaled_ef = static_cast<int64_t>(std::ceil(static_cast<double>(req_k) * ef_scale));
+            const int64_t req_ef = calc_pruned_search_ef(req_k, std::max(base_ef, scaled_ef));
 
             const float *b_dists = nullptr;
             const int64_t *b_ids = nullptr;
@@ -2939,7 +2984,12 @@ int ObVectorIndexSegQueryHandler::knn_search(ObVsagQueryResult &result, int segm
         } else if (!handled) {
           ObVecPruneProfStats *prof_stats = get_tl_vec_prune_prof_stats();
           const int64_t seg_start_us = OB_NOT_NULL(prof_stats) ? ObTimeUtility::fast_current_time() : 0;
-          ObCostGuard dense_cost_guard(this, "pre", actual_ef_search, actual_query_limit);
+          int64_t search_ef = actual_ef_search;
+          if (prune_distance_bound_ != FLT_MAX && ERRSIM_VEC_DISABLE_DISTANCE_PRUNING == OB_SUCCESS) {
+            const int64_t base_ef = get_pruned_search_base_ef(*query_cond_, segment_querier_->handle_->index_);
+            search_ef = calc_pruned_search_ef(actual_query_limit, std::max(base_ef, actual_ef_search));
+          }
+          ObCostGuard dense_cost_guard(this, "pre", search_ef, actual_query_limit);
           if (OB_FAIL(obvectorutil::knn_search(segment_querier_->handle_->index_,
             query_vector_,
             dim_,
@@ -2948,7 +2998,7 @@ int ObVectorIndexSegQueryHandler::knn_search(ObVsagQueryResult &result, int segm
             result.vids_,
             result.extra_info_buf_ptr_,
             result.total_,
-            actual_ef_search,
+            search_ef,
             segment_querier_->filter_,
             segment_querier_->reverse_filter_,
             segment_querier_->is_extra_info_filter(),
