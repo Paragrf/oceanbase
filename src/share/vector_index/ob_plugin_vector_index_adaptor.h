@@ -34,7 +34,6 @@ struct ObMigrationVectorIndexAdaptorMeta;
 namespace share
 {
 struct ObVecIndexAsyncTaskCtx;
-struct ObVecPruneAuditStats;
 class ObVsagMemContext;
 class ObPluginVectorIndexMgr;
 
@@ -388,8 +387,7 @@ public:
       is_refresh_adaptor_(false),
       complete_delta_lock_(nullptr),
       task_ctx_(nullptr),
-      scn_(),
-      audit_stats_(nullptr) {};
+      scn_() {};
   ~ObVectorQueryAdaptorResultContext();
   int init_bitmaps();
   int init_prefilter(const int64_t &min, const int64_t &max);
@@ -429,7 +427,6 @@ public:
   void set_is_refresh_adaptor(const bool is_refresh_adaptor) { is_refresh_adaptor_ = is_refresh_adaptor; }
   bool get_is_refresh_adaptor() { return is_refresh_adaptor_; }
   void set_scn(const SCN scn) { scn_ = scn; }
-  void set_audit_stats(ObVecPruneAuditStats *stats) { audit_stats_ = stats; }
   SCN get_scn() const { return scn_; }
   const share::ObLSID &get_ls_id() const { return ls_id_; }
 
@@ -474,7 +471,6 @@ private:
   TCRWLock *complete_delta_lock_;
   ObVecIndexAsyncTaskCtx *task_ctx_;
   SCN scn_;
-  ObVecPruneAuditStats *audit_stats_;
 };
 
 class ObVectorQueryConditions {

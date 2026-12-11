@@ -185,11 +185,6 @@ private:
     OUTROW_LOB_CNT,
     SS_OBJECT_STORAGE_READS,
     PARENT_TRACE_ID,
-    VEC_TOTAL_US,
-    VEC_BASE_US,
-    VEC_ITER_US,
-    VEC_MERGE_US,
-    VEC_SEARCH_COUNT,
   };
 
   const static int64_t PRI_KEY_IP_IDX        = 0;

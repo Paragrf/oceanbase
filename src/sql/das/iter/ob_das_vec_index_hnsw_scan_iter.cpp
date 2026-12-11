@@ -978,7 +978,6 @@ int ObDASVecIndexHNSWScanIter::call_pva_interface(const ObVidAdaLookupStatus& cu
         LOG_WARN("fail to prepare query cond of follower", K(ret));
       } else {
         common::ScopedTimer timer(common::ObMetricId::HS_VEC_HNSW_VSAG_QUERY_TIME);
-        ObDasVecScanUtils::bind_prune_audit_stats(exec_ctx_, ada_ctx);
         if (OB_FAIL(adaptor.query_result(ls_id_, &ada_ctx, query_cond_, adaptor_vid_iter_))) {
           LOG_WARN("failed to query result.", K(ret));
         }

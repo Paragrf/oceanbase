@@ -14,18 +14,12 @@
 
 namespace oceanbase
 {
-namespace share
-{
-class ObVectorQueryAdaptorResultContext;
-}
 namespace sql
 {
 class ObDasVecScanUtils
 {
 public:
   static const uint64_t MAX_BRUTE_FORCE_SIZE = 1;
-  static void bind_prune_audit_stats(
-      ObExecContext *exec_ctx, share::ObVectorQueryAdaptorResultContext &adaptor_ctx);
   static int set_lookup_key(ObRowkey &rowkey, ObTableScanParam &scan_param, uint64_t table_id);
   static int set_lookup_range(const ObNewRange &look_range, ObTableScanParam &scan_param, uint64_t table_id);
   static void release_scan_param(ObTableScanParam &scan_param);

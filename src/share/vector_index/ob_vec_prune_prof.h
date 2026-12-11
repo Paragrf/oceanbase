@@ -57,24 +57,6 @@ struct ObVecPruneProfStats
   int64_t merge_us_;
 };
 
-struct ObVecPruneAuditStats
-{
-  int64_t total_us_;
-  int64_t base_us_;
-  int64_t iter_us_;
-  int64_t merge_us_;
-  int64_t search_count_;
-
-  void add(int64_t total_us, const ObVecPruneProfStats &stats)
-  {
-    total_us_ += total_us;
-    base_us_ += stats.base_us_;
-    iter_us_ += stats.iter_us_;
-    merge_us_ += stats.merge_us_;
-    ++search_count_;
-  }
-};
-
 ObVecPruneProfStats *&get_tl_vec_prune_prof_stats();
 
 class ObVecPruneProfGuard
