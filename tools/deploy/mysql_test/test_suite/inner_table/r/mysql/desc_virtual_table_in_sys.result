@@ -925,6 +925,11 @@ tx_table_read_cnt	bigint(20)	YES		NULL
 outrow_lob_cnt	bigint(20)	YES		NULL	
 ss_object_storage_reads	bigint(20)	YES		NULL	
 parent_trace_id	varchar(128)	YES		NULL	
+vec_total_us	bigint(20)	YES		NULL	
+vec_base_us	bigint(20)	YES		NULL	
+vec_iter_us	bigint(20)	YES		NULL	
+vec_merge_us	bigint(20)	YES		NULL	
+vec_search_count	bigint(20)	YES		NULL	
 select /*+QUERY_TIMEOUT(60000000)*/ IF(count(*) >= 0, 1, 0) from oceanbase.__all_virtual_sql_audit;
 IF(count(*) >= 0, 1, 0)
 1

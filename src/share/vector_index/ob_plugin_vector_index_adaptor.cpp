@@ -4656,6 +4656,9 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
     if (OB_SUCC(ret) && can_distance_prune) {
       const int64_t now_us = ObTimeUtility::fast_current_time();
       const int64_t total_us = now_us - prof_total_start_us;
+      if (OB_NOT_NULL(ctx->audit_stats_)) {
+        ctx->audit_stats_->add(total_us, prof_stats);
+      }
       static int64_t sample_seq = 0;
       static int64_t last_slow_log_us = 0;
       const bool is_sample = ((ATOMIC_AAF(&sample_seq, 1) & 0xFF) == 0);

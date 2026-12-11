@@ -6,11 +6,33 @@
 #define USING_LOG_PREFIX SQL_DAS
 
 #include "sql/das/iter/ob_das_vec_scan_utils.h"
+#include "share/config/ob_server_config.h"
+#include "share/vector_index/ob_plugin_vector_index_adaptor.h"
+#include "sql/engine/ob_exec_context.h"
+#include "sql/engine/ob_physical_plan.h"
+#include "sql/engine/ob_physical_plan_ctx.h"
+#include "sql/session/ob_sql_session_info.h"
 
 namespace oceanbase
 {
 namespace sql
 {
+void ObDasVecScanUtils::bind_prune_audit_stats(
+    ObExecContext *exec_ctx, share::ObVectorQueryAdaptorResultContext &adaptor_ctx)
+{
+  share::ObVecPruneAuditStats *stats = nullptr;
+  if (GCONF.enable_sql_audit && nullptr != exec_ctx) {
+    const ObPhysicalPlanCtx *plan_ctx = exec_ctx->get_physical_plan_ctx();
+    ObSQLSessionInfo *session = exec_ctx->get_my_session();
+    const ObPhysicalPlan *plan = nullptr == plan_ctx ? nullptr : plan_ctx->get_phy_plan();
+    // Only local serial execution owns the entire statement's vector statistics.
+    if (nullptr != session && nullptr != plan && plan->is_local_plan() && plan->get_px_dop() <= 1) {
+      stats = &session->get_raw_audit_record().vec_prune_stats_;
+    }
+  }
+  adaptor_ctx.set_audit_stats(stats);
+}
+
 int ObDasVecScanUtils::set_lookup_key(ObRowkey &rowkey, ObTableScanParam &scan_param, uint64_t table_id)
 {
   int ret = OB_SUCCESS;

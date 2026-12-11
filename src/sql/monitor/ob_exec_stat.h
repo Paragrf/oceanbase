@@ -41,6 +41,7 @@ EVENT_INFO(SS_READ_OBJECT_STORAGE_COUNT, ss_read_object_storage_count)
 #include "sql/ob_sql_define.h"
 #include "sql/plan_cache/ob_plan_cache_util.h"
 #include "lib/stat/ob_diagnostic_info.h"
+#include "share/vector_index/ob_vec_prune_prof.h"
 namespace oceanbase
 {
 namespace sql
@@ -436,6 +437,7 @@ struct ObAuditRecordData {
   int64_t request_memory_used_;
   ObExecTimestamp exec_timestamp_;
   ObExecRecord exec_record_;
+  share::ObVecPruneAuditStats vec_prune_stats_;
   ObTableScanStat table_scan_stat_;
   int64_t ps_stmt_id_;
   int64_t ps_inner_stmt_id_;

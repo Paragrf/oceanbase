@@ -1116,6 +1116,26 @@ int ObGvSqlAudit::fill_cells(obmysql::ObMySQLRequestRecord &record)
                 ObCharset::get_default_charset()));
           }
         } break;
+        case VEC_TOTAL_US:
+        case VEC_BASE_US:
+        case VEC_ITER_US:
+        case VEC_MERGE_US:
+        case VEC_SEARCH_COUNT: {
+          const share::ObVecPruneAuditStats &stats = record.data_.vec_prune_stats_;
+          if (stats.search_count_ == 0) {
+            cells[cell_idx].set_null();
+          } else {
+            int64_t value = stats.search_count_;
+            switch (col_id) {
+              case VEC_TOTAL_US: value = stats.total_us_; break;
+              case VEC_BASE_US: value = stats.base_us_; break;
+              case VEC_ITER_US: value = stats.iter_us_; break;
+              case VEC_MERGE_US: value = stats.merge_us_; break;
+              default: break;
+            }
+            cells[cell_idx].set_int(value);
+          }
+        } break;
         case PLSQL_EXEC_TIME: {
           cells[cell_idx].set_int(record.data_.plsql_exec_time_);
         } break;

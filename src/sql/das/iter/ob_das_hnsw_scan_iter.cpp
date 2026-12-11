@@ -1279,6 +1279,7 @@ int ObDASHNSWScanIter::process_adaptor_state_hnsw(ObIAllocator &allocator, bool 
   ObPluginVectorIndexService *vec_index_service = MTL(ObPluginVectorIndexService *);
   ObPluginVectorIndexAdapterGuard adaptor_guard;
   ObVectorQueryAdaptorResultContext ada_ctx(MTL_ID(), ls_id_, extra_column_count_, &vec_op_alloc_, &allocator);
+  ObDasVecScanUtils::bind_prune_audit_stats(exec_ctx_, ada_ctx);
   share::ObVectorIndexAcquireCtx index_ctx;
   if (OB_FAIL(build_vec_index_acquire_ctx(index_ctx))) {
     LOG_WARN("failed to build vector index acquire ctx", K(ret));
