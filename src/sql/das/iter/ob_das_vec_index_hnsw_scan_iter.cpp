@@ -10,6 +10,7 @@
 #include "sql/engine/expr/ob_expr_lob_utils.h"
 #include "sql/engine/expr/ob_expr_vector.h"
 #include "share/vector_index/ob_plugin_vector_index_utils.h"
+#include "share/vector_index/ob_vec_prune_sql_trace.h"
 #include "sql/das/iter/ob_das_profile_iter.h"
 #include "lib/utility/ob_tracepoint.h"
 
@@ -293,6 +294,7 @@ bool ObDASVecIndexHNSWScanIter::is_parallel_with_block_granule()
 int ObDASVecIndexHNSWScanIter::process_adaptor_state(bool is_vectorized)
 {
   int ret = OB_SUCCESS;
+  ObVecPruneSqlSearchGuard vec_prune_search(exec_ctx_);
 
   bool ls_leader = true;
   if (!query_cond_->is_inited()) {

@@ -18,6 +18,7 @@
 #include "sql/das/ob_das_ir_define.h"
 #include "sql/das/iter/ob_das_func_data_iter.h"
 #include "share/vector_index/ob_vector_index_util.h"
+#include "share/vector_index/ob_vec_prune_sql_trace.h"
 #include "lib/utility/ob_sort.h"
 #include "share/config/ob_server_config.h"
 
@@ -1158,6 +1159,7 @@ int ObDASHNSWScanIter::truncate_by_limit()
 int ObDASHNSWScanIter::process_adaptor_state(bool is_vectorized)
 {
   int ret = OB_SUCCESS;
+  ObVecPruneSqlSearchGuard vec_prune_search(exec_ctx_);
   // entry of hnsw scan iter, most hnsw scan should be finish within 1s
   ObCostGuard hnsw_total_cost_guard(nullptr,
                                     is_vectorized ? "hnsw_process_adaptor_state_total_vectorized"

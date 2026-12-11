@@ -19,6 +19,7 @@
 #include "storage/ob_locality_manager.h"
 #include "sql/engine/expr/ob_expr_lob_utils.h"
 #include "share/resource_manager/ob_resource_manager.h"
+#include "share/vector_index/ob_vec_prune_sql_trace.h"
 #ifdef OB_BUILD_SPM
 #include "sql/spm/ob_spm_controller.h"
 #endif
@@ -5101,6 +5102,31 @@ int ObSQLUtils::handle_audit_record(bool need_retry,
       // failed to get request manager, maybe tenant has been dropped, NOT NEED TO record;
     } else {
       const ObAuditRecordData &audit_record = session.get_final_audit_record(exec_mode);
+      const share::ObVecPruneSqlStats *vec_stats = !session.is_inner()
+          && (EXECUTE_LOCAL == exec_mode || EXECUTE_PS_EXECUTE == exec_mode)
+          ? share::ObVecPruneSqlRequestGuard::get_stats_for(session)
+          : nullptr;
+      const ObExecTimestamp &timing = audit_record.exec_timestamp_;
+      if (nullptr != vec_stats && OB_PHY_PLAN_LOCAL == audit_record.plan_type_
+          && vec_stats->saw_vector_scan_) {
+        const char *prof_tag = "sql_slow";
+        const bool has_search_stats = vec_stats->search_count_ > 0;
+        const bool has_prune_stats = vec_stats->prune_search_count_ > 0;
+        LOG_WARN("[VEC_PRUNE_PROF]",
+                 KCSTRING(prof_tag),
+                 "trace_id", audit_record.trace_id_,
+                 "elapsed_us", timing.elapsed_t_,
+                 "execute_us", timing.executor_t_,
+                 "queue_us", timing.queue_t_,
+                 "get_plan_us", timing.get_plan_t_,
+                 "vec_total_us", has_search_stats ? vec_stats->total_us_ : -1,
+                 "base_us", has_prune_stats ? vec_stats->base_us_ : -1,
+                 "iter_us", has_prune_stats ? vec_stats->iter_us_ : -1,
+                 "merge_us", has_search_stats ? vec_stats->merge_us_ : -1,
+                 "vec_search_count", vec_stats->search_count_,
+                 "vec_prune_search_count", vec_stats->prune_search_count_,
+                 "gap_us", has_search_stats ? timing.executor_t_ - vec_stats->total_us_ : -1);
+      }
       if (OB_FAIL(req_manager->record_request(audit_record,
                                               session.enable_query_response_time_stats(),
                                               session.get_tenant_query_record_size_limit(),

@@ -8,6 +8,7 @@
 #include "observer/mysql/obmp_query.h"
 
 #include "share/ob_resource_limit.h"
+#include "share/vector_index/ob_vec_prune_sql_trace.h"
 #include "observer/mysql/ob_sync_plan_driver.h"
 #include "observer/mysql/ob_sync_cmd_driver.h"
 #include "observer/mysql/ob_async_cmd_driver.h"
@@ -517,6 +518,7 @@ int ObMPQuery::do_process_single_stmt(const ObMultiStmtItem &multi_stmt_item,
 {
   int ret = OB_SUCCESS;
   FLTSpanGuard(mpquery_single_stmt);
+  ObVecPruneSqlRequestGuard vec_prune_request(session);
   ObReqTimeGuard req_timeinfo_guard;
   ObMemPerfGuard mem_perf_guard("mpquery_single_stmt");
   ctx_.spm_ctx_.reset();

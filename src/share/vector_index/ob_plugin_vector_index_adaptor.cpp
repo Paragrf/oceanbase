@@ -7,6 +7,7 @@
 
 #include "ob_plugin_vector_index_adaptor.h"
 #include "ob_vec_prune_prof.h"
+#include "ob_vec_prune_sql_trace.h"
 #include "storage/ob_storage_rpc.h"
 #include "storage/access/ob_table_scan_iterator.h"
 #include "share/vector_index/ob_vector_index_util.h"
@@ -24,6 +25,8 @@ namespace oceanbase
 {
 namespace share
 {
+thread_local ObVecPruneSqlRequestGuard *ObVecPruneSqlRequestGuard::current_ = nullptr;
+thread_local ObVecPruneSqlStats *ObVecPruneSqlSearchGuard::current_ = nullptr;
 
 ERRSIM_POINT_DEF(ERRSIM_VEC_DISABLE_MERGE, "When set, check_need_merge always returns false and vector index merge is disabled.");
 ObVectorIndexInfo::ObVectorIndexInfo()
@@ -4651,8 +4654,20 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
         result_list, max_res_cnt, actual_res_cnt, merge_vids, merge_distance, merge_extra_info_ptr))) {
       LOG_WARN("failed to merge delta and snap vids.", K(ret));
     }
-    prof_stats.merge_us_ = ObTimeUtility::fast_current_time() - merge_start_us;
+    const int64_t merge_end_us = ObTimeUtility::fast_current_time();
+    prof_stats.merge_us_ = merge_end_us - merge_start_us;
 
+    ObVecPruneSqlStats *sql_stats = nullptr;
+    if (OB_SUCC(ret)) {
+      sql_stats = ObVecPruneSqlSearchGuard::get_stats();
+      if (nullptr == sql_stats) {
+        sql_stats = ObVecPruneSqlRequestGuard::get_stats_for_current_trace();
+      }
+      if (nullptr != sql_stats) {
+        sql_stats->saw_vector_scan_ = true;
+        sql_stats->add(merge_end_us - prof_total_start_us, prof_stats, can_distance_prune);
+      }
+    }
     if (OB_SUCC(ret) && can_distance_prune) {
       const int64_t now_us = ObTimeUtility::fast_current_time();
       const int64_t total_us = now_us - prof_total_start_us;
@@ -4674,6 +4689,7 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
             : FLT_MAX;
         LOG_INFO("[VEC_PRUNE_PROF]",
                  KCSTRING(prof_tag),
+                 "sql_stats_linked", nullptr != sql_stats,
                  K(total_segment_cnt),
                  "k", query_cond->query_limit_,
                  K(dim),

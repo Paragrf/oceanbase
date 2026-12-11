@@ -6,9 +6,54 @@
 #define USING_LOG_PREFIX SQL_DAS
 
 #include "sql/das/iter/ob_das_vec_scan_utils.h"
+#include "share/config/ob_server_config.h"
+#include "share/vector_index/ob_vec_prune_sql_trace.h"
+#include "sql/engine/ob_exec_context.h"
+#include "sql/engine/ob_physical_plan.h"
+#include "sql/engine/ob_physical_plan_ctx.h"
+#include "sql/session/ob_sql_session_info.h"
 
 namespace oceanbase
 {
+namespace share
+{
+ObVecPruneSqlStats *ObVecPruneSqlRequestGuard::get_stats_for_current_trace()
+{
+  ObVecPruneSqlStats *stats = nullptr;
+  ObVecPruneSqlRequestGuard *request = current_;
+  if (nullptr != request && GCONF.enable_sql_audit
+      && !request->session_->is_inner() && !request->session_->is_remote_session()
+      && request->session_->get_local_ob_enable_sql_audit()) {
+    const common::ObCurTraceId::TraceId *trace_id = common::ObCurTraceId::get_trace_id();
+    if (nullptr != trace_id && trace_id->is_valid() && request->trace_id_.equals(*trace_id)) {
+      stats = &request->stats_;
+    }
+  }
+  return stats;
+}
+
+ObVecPruneSqlSearchGuard::ObVecPruneSqlSearchGuard(sql::ObExecContext *exec_ctx)
+  : prev_(current_)
+{
+  current_ = nullptr;
+  if (GCONF.enable_sql_audit && nullptr != exec_ctx) {
+    const sql::ObSQLSessionInfo *session = exec_ctx->get_my_session();
+    if (nullptr != session && !session->is_inner() && !session->is_remote_session()
+        && session->get_local_ob_enable_sql_audit()) {
+      const sql::ObPhysicalPlanCtx *plan_ctx = exec_ctx->get_physical_plan_ctx();
+      const sql::ObPhysicalPlan *plan = nullptr == plan_ctx ? nullptr : plan_ctx->get_phy_plan();
+      // The final audit row checks plan locality. A DAS sub-context may lack the plan.
+      if (nullptr == plan || (plan->is_local_plan() && plan->get_px_dop() <= 1)) {
+        current_ = ObVecPruneSqlRequestGuard::get_stats_for(*session);
+        if (nullptr != current_) {
+          current_->saw_vector_scan_ = true;
+        }
+      }
+    }
+  }
+}
+}  // namespace share
+
 namespace sql
 {
 int ObDasVecScanUtils::set_lookup_key(ObRowkey &rowkey, ObTableScanParam &scan_param, uint64_t table_id)
