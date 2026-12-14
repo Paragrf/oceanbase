@@ -10,6 +10,7 @@
 #include "sql/engine/expr/ob_expr_lob_utils.h"
 #include "sql/engine/expr/ob_expr_vector.h"
 #include "share/vector_index/ob_plugin_vector_index_utils.h"
+#include "share/vector_index/ob_vec_prune_sql_trace.h"
 #include "sql/das/iter/ob_das_profile_iter.h"
 #include "lib/utility/ob_tracepoint.h"
 
@@ -293,6 +294,7 @@ bool ObDASVecIndexHNSWScanIter::is_parallel_with_block_granule()
 int ObDASVecIndexHNSWScanIter::process_adaptor_state(bool is_vectorized)
 {
   int ret = OB_SUCCESS;
+  ObVecPruneSqlSearchGuard vec_prune_search(exec_ctx_);
 
   bool ls_leader = true;
   if (!query_cond_->is_inited()) {
@@ -1321,6 +1323,7 @@ int ObDASVecIndexHNSWScanIter::recompute_exact_distances()
               ret = OB_ERR_INVALID_VECTOR_DIM;
               LOG_WARN("raw vector dim mismatch", K(ret), K(i), K(raw_size),
                        K(vec_dim), K(search_param_.dim_));
+            } else if (OB_FALSE_IT(share::ObVecPruneSqlSearchGuard::add_das_dist_calc(1))) {
             } else if (OB_FAIL(ObExprVectorDistance::DisFunc<float>::distance_funcs[vec_dis_type](
                            raw_data, query_data, raw_size, dis_value))) {
               LOG_WARN("failed to calculate distance", K(ret), K(i), K(vec_dis_type), K(vids[i]));

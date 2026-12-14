@@ -7,6 +7,9 @@
 
 #include "ob_plugin_vector_index_adaptor.h"
 #include "ob_vector_index_distance_prune.h"
+#include "ob_vec_prune_prof.h"
+#include "ob_vec_prune_sql_trace.h"
+#include "lib/vector/ob_vsag_prof.h"
 #include "storage/ob_storage_rpc.h"
 #include "storage/access/ob_table_scan_iterator.h"
 #include "share/vector_index/ob_vector_index_util.h"
@@ -17,6 +20,7 @@
 #include "share/vector_index/ob_vector_index_async_task_util.h"
 #include "share/allocator/ob_tenant_vector_allocator.h"
 #include "share/vector_index/ob_vector_index_aux_table_handler.h"
+#include "sql/monitor/ob_exec_stat.h"
 #include "storage/vector_index/ob_vector_index_refresh.h"
 #include "lib/utility/ob_tracepoint.h"
 
@@ -24,6 +28,96 @@ namespace oceanbase
 {
 namespace share
 {
+thread_local ObVecPruneSqlRequestGuard *ObVecPruneSqlRequestGuard::current_ = nullptr;
+thread_local ObVecPruneSqlStats *ObVecPruneSqlSearchGuard::current_ = nullptr;
+thread_local const char *ObVecPruneSqlSearchGuard::bind_status_ = "no_das_scope";
+
+ObVecPruneSqlRequestGuard::~ObVecPruneSqlRequestGuard()
+{
+  if (stats_.emit_diagnostic_) {
+    const char *prof_tag = "sql_diag";
+    const char *protocol = protocol_;
+    const char *finish_status = finish_status_;
+    LOG_INFO("[VEC_PRUNE_PROF]",
+             KCSTRING(prof_tag),
+             KCSTRING(protocol),
+             "request_trace_id", trace_id_,
+             K_(finish_trace_id),
+             KCSTRING(finish_status),
+             K_(finish_session_mismatch),
+             K_(finish_plan_type),
+             K_(finish_worker_count),
+             K_(finish_elapsed_us),
+             K_(finish_execute_us),
+             "vec_search_count", stats_.search_count_,
+             "vec_prune_search_count", stats_.prune_search_count_);
+  }
+  current_ = prev_;
+}
+
+void ObVecPruneSqlRequestGuard::log_at_sql_end(const sql::ObSQLSessionInfo &session,
+                                             const sql::ObAuditRecordData &audit_record,
+                                             bool need_retry)
+{
+  ObVecPruneSqlRequestGuard *request = current_;
+  if (nullptr == request) {
+    return;
+  } else if (request->session_ != &session) {
+    request->finish_session_mismatch_ = true;
+    return;
+  } else if (!request->stats_.saw_vector_scan_) {
+    return;
+  }
+  const ObVecPruneSqlStats *vec_stats = &request->stats_;
+  const common::ObCurTraceId::TraceId *trace_id = common::ObCurTraceId::get_trace_id();
+  const sql::ObExecTimestamp &timing = audit_record.exec_timestamp_;
+  if (vec_stats->emit_diagnostic_) {
+    if (nullptr != trace_id && trace_id->is_valid()) {
+      request->finish_trace_id_.set(*trace_id);
+    } else {
+      request->finish_trace_id_.reset();
+    }
+    request->finish_plan_type_ = audit_record.plan_type_;
+    request->finish_worker_count_ = audit_record.used_worker_cnt_;
+    request->finish_elapsed_us_ = timing.elapsed_t_;
+    request->finish_execute_us_ = timing.executor_t_;
+  }
+  if (need_retry) {
+    request->finish_status_ = "retry";
+  } else if (sql::OB_PHY_PLAN_LOCAL != audit_record.plan_type_) {
+    request->finish_status_ = "non_local_plan";
+  } else {
+    if (vec_stats->emit_diagnostic_) {
+      request->finish_status_ =
+          IS_LOG_ENABLED(INFO) && OB_LOG_MOD_NEED_TO_PRINT(SHARE, INFO)
+          ? "info_attempted" : "info_level_filtered";
+    }
+    const char *prof_tag = "sql_slow";
+    const bool has_search_stats = vec_stats->search_count_ > 0;
+    const bool has_prune_stats = vec_stats->prune_search_count_ > 0;
+    LOG_INFO("[VEC_PRUNE_PROF]",
+             KCSTRING(prof_tag),
+             KPC(trace_id),
+             "elapsed_us", timing.elapsed_t_,
+             "execute_us", timing.executor_t_,
+             "queue_us", timing.queue_t_,
+             "get_plan_us", timing.get_plan_t_,
+             "vec_total_us", has_search_stats ? vec_stats->total_us_ : -1,
+             "base_us", has_prune_stats ? vec_stats->base_us_ : -1,
+             "iter_us", has_prune_stats ? vec_stats->iter_us_ : -1,
+             "merge_us", has_search_stats ? vec_stats->merge_us_ : -1,
+             "vec_search_count", vec_stats->search_count_,
+             "vec_prune_search_count", vec_stats->prune_search_count_,
+             "gap_us", has_search_stats ? timing.executor_t_ - vec_stats->total_us_ : -1,
+             "vsag_knn_calls", vec_stats->vsag_knn_calls_,
+             "vsag_dist_cmp", vec_stats->has_vsag_dist_cmp_ ? vec_stats->vsag_dist_cmp_ : -1,
+             "vsag_hops", vec_stats->has_vsag_dist_cmp_ ? vec_stats->vsag_hops_ : -1,
+             "vsag_flt_chk", vec_stats->vsag_filter_checks_,
+             "cal_dist_cnt", vec_stats->cal_dist_vec_cnt_,
+             "das_dist_cnt", vec_stats->das_dist_calc_cnt_,
+             "ob_dist_cmp", vec_stats->ob_dist_cmp_cnt_);
+  }
+}
 
 ERRSIM_POINT_DEF(ERRSIM_VEC_DISABLE_MERGE, "When set, check_need_merge always returns false and vector index merge is disabled.");
 ObVectorIndexInfo::ObVectorIndexInfo()
@@ -4474,7 +4568,13 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
     }
   }
 
+  ObVecPruneProfStats prof_stats;
+  common::obvsag::ObVsagQueryProfStats vsag_prof;
+  common::obvsag::ObVsagQueryProfGuard vsag_prof_guard(&vsag_prof);
+  ObVecPruneProfGuard prof_guard(&prof_stats);
+  const int64_t prof_total_start_us = ObTimeUtility::fast_current_time();
   if (OB_SUCC(ret) && !is_sparse_vector && !ctx->is_prefilter_valid() && !query_cond->is_post_with_filter_) {
+    const int64_t conv_start_us = ObTimeUtility::fast_current_time();
     bool use_ifilter = false;
     bool use_dfilter = false;
     for (int64_t i = 0; i < ctx->segments_.count(); ++i) {
@@ -4492,6 +4592,7 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
     if (use_dfilter && OB_NOT_NULL(ctx->dfilter_)) {
       ctx->dfilter_->try_convert_roaring_to_byte_array(search_budget);
     }
+    prof_stats.bitmap_conv_us_ = ObTimeUtility::fast_current_time() - conv_start_us;
   }
 
   const int total_segment_cnt = static_cast<int>(ctx->segments_.count());
@@ -4513,6 +4614,7 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
   float fast_dk = FLT_MAX;
   bool has_fast_dk = false;
   if (can_distance_prune) {
+    const int64_t prep_start_us = ObTimeUtility::fast_current_time();
     ObSEArray<int64_t, 8> seg_vec_cnts;
     for (int64_t i = 0; OB_SUCC(ret) && i < total_segment_cnt; ++i) {
       int64_t seg_vec_cnt = 0;
@@ -4541,6 +4643,7 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
         seg_vec_cnts.at(j + 1) = key_cnt;
       }
     }
+    prof_stats.prep_us_ = ObTimeUtility::fast_current_time() - prep_start_us;
   }
 
   handler.total_vec_cnt_ = total_vec_cnt;
@@ -4573,6 +4676,7 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
           fast_dk = res->distances_[q_limit - 1];
           has_fast_dk = true;
         } else {
+          const int64_t bnd_start_us = ObTimeUtility::fast_current_time();
           int tmp_ret = OB_SUCCESS;
           if (!dist_bound.is_inited()) {
             tmp_ret = dist_bound.init(ctx->tmp_allocator_, q_limit);
@@ -4580,6 +4684,7 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
           if (OB_SUCCESS == tmp_ret) {
             tmp_ret = dist_bound.update_from_segment(res->vids_, res->distances_, res->total_);
           }
+          prof_stats.bound_update_us_ += ObTimeUtility::fast_current_time() - bnd_start_us;
           if (OB_SUCCESS != tmp_ret) {
             LOG_WARN("update dist_bound failed, disable pruning for remaining segments", K(tmp_ret));
             handler.enable_distance_pruning_ = false;
@@ -4632,6 +4737,7 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
       }
     }
 
+    const int64_t merge_start_us = ObTimeUtility::fast_current_time();
     if (OB_FAIL(ret)) {
     } else if (index_type == VIAT_HNSW_BQ) {
       if (OB_FAIL(ObPluginVectorIndexHelper::driect_merge_delta_and_snap_vids(
@@ -4641,6 +4747,104 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
     } else if (OB_FAIL(ObPluginVectorIndexHelper::sort_merge_delta_and_snap_vids(
         result_list, max_res_cnt, actual_res_cnt, merge_vids, merge_distance, merge_extra_info_ptr))) {
       LOG_WARN("failed to merge delta and snap vids.", K(ret));
+    }
+    const int64_t merge_end_us = ObTimeUtility::fast_current_time();
+    prof_stats.merge_us_ = merge_end_us - merge_start_us;
+    prof_stats.vsag_knn_calls_ = vsag_prof.knn_call_cnt_;
+    prof_stats.vsag_dist_cmp_ = vsag_prof.vsag_dist_cmp_;
+    prof_stats.vsag_hops_ = vsag_prof.vsag_hops_;
+    prof_stats.has_vsag_dist_cmp_ = vsag_prof.has_vsag_dist_cmp_;
+    prof_stats.vsag_filter_checks_ = vsag_prof.filter_check_cnt_;
+    prof_stats.vsag_filter_pass_ = vsag_prof.filter_pass_cnt_;
+    prof_stats.cal_dist_vec_cnt_ = vsag_prof.cal_dist_vec_cnt_;
+
+    ObVecPruneSqlStats *sql_stats = nullptr;
+    const char *sql_bind_path = "none";
+    const char *sql_trace_bind_status = "not_needed";
+    if (OB_SUCC(ret)) {
+      sql_stats = ObVecPruneSqlSearchGuard::get_stats();
+      if (nullptr != sql_stats) {
+        sql_bind_path = "das";
+      } else {
+        sql_stats = ObVecPruneSqlRequestGuard::get_stats_for_current_trace(sql_trace_bind_status);
+        if (nullptr != sql_stats) {
+          sql_bind_path = "trace";
+        }
+      }
+      if (nullptr != sql_stats) {
+        sql_stats->saw_vector_scan_ = true;
+        sql_stats->add(merge_end_us - prof_total_start_us, prof_stats, can_distance_prune);
+      }
+    }
+    if (OB_SUCC(ret) && can_distance_prune) {
+      const int64_t now_us = ObTimeUtility::fast_current_time();
+      const int64_t total_us = now_us - prof_total_start_us;
+      static int64_t sample_seq = 0;
+      static int64_t last_slow_log_us = 0;
+      const bool is_sample = ((ATOMIC_AAF(&sample_seq, 1) & 0xFF) == 0);
+      bool is_slow = false;
+      if (!is_sample && total_us >= 100000) {
+        int64_t prev_ts = ATOMIC_LOAD(&last_slow_log_us);
+        if (now_us - prev_ts >= 200000 && ATOMIC_BCAS(&last_slow_log_us, prev_ts, now_us)) {
+          is_slow = true;
+        }
+      }
+      if (is_sample || is_slow) {
+        if (nullptr != sql_stats) {
+          sql_stats->emit_diagnostic_ = true;
+        }
+        const char *prof_tag = is_sample ? "sample" : "slow";
+        const char *sql_das_bind_status = ObVecPruneSqlSearchGuard::get_bind_status();
+        const common::ObCurTraceId::TraceId *sql_request_trace_id =
+            ObVecPruneSqlRequestGuard::get_request_trace_id();
+        const float dk = has_fast_dk ? fast_dk : dist_bound.get_bound();
+        const float rbound = dk;
+        LOG_INFO("[VEC_PRUNE_PROF]",
+                 KCSTRING(prof_tag),
+                 "sql_stats_linked", nullptr != sql_stats,
+                 K(total_segment_cnt),
+                 "k", query_cond->query_limit_,
+                 K(dim),
+                 K(total_us),
+                 "conv_us", prof_stats.bitmap_conv_us_,
+                 "prep_us", prof_stats.prep_us_,
+                 "base_us", prof_stats.base_us_,
+                 "bnd_upd_us", prof_stats.bound_update_us_,
+                 K(dk),
+                 K(rbound),
+                 "iter_us", prof_stats.iter_us_,
+                 "iter_rounds", prof_stats.iter_rounds_,
+                 "iter_out", prof_stats.iter_out_cnt_,
+                 "iter_sort_us", prof_stats.iter_sort_us_,
+                 "bf_us", prof_stats.bf_us_,
+                 "bf_calc_us", prof_stats.bf_calc_us_,
+                 "bf_cand", prof_stats.bf_cand_cnt_,
+                 "merge_us", prof_stats.merge_us_);
+        LOG_INFO("[VEC_PRUNE_PROF_CMP]",
+                 KCSTRING(prof_tag),
+                 "vsag_knn_calls", prof_stats.vsag_knn_calls_,
+                 "vsag_dist_cmp", prof_stats.has_vsag_dist_cmp_ ? prof_stats.vsag_dist_cmp_ : -1,
+                 "base_dist_cmp", prof_stats.has_base_dist_cmp_ ? prof_stats.base_dist_cmp_ : -1,
+                 "iter_dist_cmp", prof_stats.has_iter_dist_cmp_ ? prof_stats.iter_dist_cmp_ : -1,
+                 "vsag_hops", prof_stats.has_vsag_dist_cmp_ ? prof_stats.vsag_hops_ : -1,
+                 "base_hops", prof_stats.has_base_dist_cmp_ ? prof_stats.base_hops_ : -1,
+                 "iter_hops", prof_stats.has_iter_dist_cmp_ ? prof_stats.iter_hops_ : -1,
+                 "vsag_flt_chk", prof_stats.vsag_filter_checks_,
+                 "vsag_flt_pass", prof_stats.vsag_filter_pass_,
+                 "base_flt_chk", prof_stats.base_filter_checks_,
+                 "iter_flt_chk", prof_stats.iter_filter_checks_,
+                 "cal_dist_cnt", prof_stats.cal_dist_vec_cnt_,
+                 "bf_cmp", prof_stats.bf_cmp_cnt_,
+                 "bnd_cmp", prof_stats.bound_cmp_cnt_,
+                 "iter_cmp", prof_stats.iter_cmp_cnt_,
+                 "merge_cmp", prof_stats.merge_cmp_cnt_,
+                 "ob_dist_cmp", prof_stats.total_ob_dist_cmp());
+        LOG_INFO("[VEC_PRUNE_PROF_SQL]",
+                 KCSTRING(sql_bind_path),
+                 KCSTRING(sql_das_bind_status),
+                 KCSTRING(sql_trace_bind_status),
+                 KPC(sql_request_trace_id));
+      }
     }
 
     if (OB_FAIL(ret)) {

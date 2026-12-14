@@ -8,6 +8,7 @@
 #include "observer/mysql/obmp_query.h"
 
 #include "share/ob_resource_limit.h"
+#include "share/vector_index/ob_vec_prune_sql_trace.h"
 #include "observer/mysql/ob_sync_plan_driver.h"
 #include "observer/mysql/ob_sync_cmd_driver.h"
 #include "observer/mysql/ob_async_cmd_driver.h"
@@ -517,6 +518,7 @@ int ObMPQuery::do_process_single_stmt(const ObMultiStmtItem &multi_stmt_item,
 {
   int ret = OB_SUCCESS;
   FLTSpanGuard(mpquery_single_stmt);
+  ObVecPruneSqlRequestGuard vec_prune_request(session, "COM_QUERY");
   ObReqTimeGuard req_timeinfo_guard;
   ObMemPerfGuard mem_perf_guard("mpquery_single_stmt");
   ctx_.spm_ctx_.reset();
@@ -1463,6 +1465,7 @@ OB_INLINE int ObMPQuery::do_process(ObSQLSessionInfo &session,
     }
     bool is_need_retry = THIS_THWORKER.need_retry() ||
         RETRY_TYPE_NONE != retry_ctrl_.get_retry_type();
+    ObVecPruneSqlRequestGuard::log_at_sql_end(session, audit_record, is_need_retry);
     (void)ObSQLUtils::handle_audit_record(is_need_retry, EXECUTE_LOCAL, session,
         ctx_.is_sensitive_);
 #ifdef OB_BUILD_AUDIT_SECURITY

@@ -6,6 +6,9 @@
 #define USING_LOG_PREFIX LIB
 
 #include "ob_vsag_adaptor.h"
+#include "ob_vsag_prof.h"
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <stdexcept>
 #include "vsag/vsag.h"
@@ -20,6 +23,20 @@
 #include "lib/oblog/ob_log.h"
 #include "lib/worker.h"
 #include "lib/allocator/ob_allocator.h"
+
+namespace oceanbase {
+namespace common {
+namespace obvsag {
+
+ObVsagQueryProfStats *&get_tl_vsag_query_prof_stats()
+{
+  static thread_local ObVsagQueryProfStats *tl_stats = nullptr;
+  return tl_stats;
+}
+
+}  // namespace obvsag
+}  // namespace common
+}  // namespace oceanbase
 
 #ifdef OB_BUILD_CDC_DISABLE_VSAG
 
@@ -109,7 +126,74 @@ public:
   bool reverse_filter_;
 };
 
-class ObVasgFilter final : public vsag::Filter {
+class ObCountedVsagFilter : public vsag::Filter {
+public:
+  int64_t get_check_cnt() const { return check_cnt_; }
+  int64_t get_pass_cnt() const { return pass_cnt_; }
+
+protected:
+  mutable int64_t check_cnt_ = 0;
+  mutable int64_t pass_cnt_ = 0;
+};
+
+static bool parse_json_int64_field(const std::string &json, const char *key, int64_t &out_val)
+{
+  if (json.empty() || nullptr == key) {
+    return false;
+  }
+  std::string quoted_key;
+  quoted_key.reserve(std::strlen(key) + 2);
+  quoted_key.push_back('"');
+  quoted_key.append(key);
+  quoted_key.push_back('"');
+  size_t pos = json.find(quoted_key);
+  if (std::string::npos == pos) {
+    return false;
+  }
+  pos += quoted_key.size();
+  while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r')) {
+    ++pos;
+  }
+  if (pos >= json.size() || json[pos] != ':') {
+    return false;
+  }
+  ++pos;
+  while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r')) {
+    ++pos;
+  }
+  if (pos >= json.size()) {
+    return false;
+  }
+  char *endptr = nullptr;
+  long long parsed = std::strtoll(json.c_str() + pos, &endptr, 10);
+  if (endptr == json.c_str() + pos) {
+    return false;
+  }
+  out_val = static_cast<int64_t>(parsed);
+  return true;
+}
+
+static void record_vsag_dataset_stats(const vsag::Dataset *ds, ObVsagQueryProfStats &prof)
+{
+  if (nullptr == ds) {
+    return;
+  }
+  const std::string stats_json = ds->GetStatistics();
+  if (stats_json.empty()) {
+    return;
+  }
+  int64_t dist_cmp = 0;
+  if (parse_json_int64_field(stats_json, "dist_cmp", dist_cmp)) {
+    prof.vsag_dist_cmp_ += dist_cmp;
+    prof.has_vsag_dist_cmp_ = true;
+  }
+  int64_t hops = 0;
+  if (parse_json_int64_field(stats_json, "hops", hops)) {
+    prof.vsag_hops_ += hops;
+  }
+}
+
+class ObVasgFilter final : public ObCountedVsagFilter {
 public:
   ObVasgFilter(float valid_ratio,
                const VidFallbackFunc &vid_fallback_func,
@@ -118,10 +202,22 @@ public:
         exinfo_fallback_func_(exinfo_fallback_func), valid_vid_(nullptr), valid_vid_count_(0) {};
   ~ObVasgFilter() {}
 
-  bool CheckValid(int64_t id) const override { return !vid_fallback_func_(id); }
+  bool CheckValid(int64_t id) const override {
+    const bool valid = !vid_fallback_func_(id);
+    ++check_cnt_;
+    if (valid) {
+      ++pass_cnt_;
+    }
+    return valid;
+  }
 
   bool CheckValid(const char *data) const override {
-    return !exinfo_fallback_func_(data);
+    const bool valid = !exinfo_fallback_func_(data);
+    ++check_cnt_;
+    if (valid) {
+      ++pass_cnt_;
+    }
+    return valid;
   }
 
   float ValidRatio() const override { return valid_ratio_; }
@@ -149,7 +245,7 @@ private:
 };
 
 template <bool ReverseFilter>
-class ObDenseBitsetVsagFilter final : public vsag::Filter {
+class ObDenseBitsetVsagFilter final : public ObCountedVsagFilter {
 public:
   ObDenseBitsetVsagFilter(float valid_ratio,
                           const uint8_t *byte_array,
@@ -172,7 +268,12 @@ public:
         }
       }
     }
-    return ReverseFilter ? hit : !hit;
+    const bool valid = ReverseFilter ? hit : !hit;
+    ++check_cnt_;
+    if (valid) {
+      ++pass_cnt_;
+    }
+    return valid;
   }
 
   bool CheckValid(const char *data) const override {
@@ -195,7 +296,7 @@ private:
 };
 
 template <bool ReverseFilter>
-class ObRoaringVsagFilter final : public vsag::Filter {
+class ObRoaringVsagFilter final : public ObCountedVsagFilter {
 public:
   ObRoaringVsagFilter(float valid_ratio,
                       const roaring::api::roaring64_bitmap_t *roaring_bitmap,
@@ -213,7 +314,12 @@ public:
     if (uid >= min_id_ && uid <= max_id_) {
       hit = roaring::api::roaring64_bitmap_contains(roaring_bitmap_, uid);
     }
-    return ReverseFilter ? hit : !hit;
+    const bool valid = ReverseFilter ? hit : !hit;
+    ++check_cnt_;
+    if (valid) {
+      ++pass_cnt_;
+    }
+    return valid;
   }
 
   bool CheckValid(const char *data) const override {
@@ -235,9 +341,9 @@ private:
   uint64_t max_id_;
 };
 
-static std::shared_ptr<vsag::Filter> make_vsag_filter(float valid_ratio,
-                                                      FilterInterface *bitmap,
-                                                      bool reverse_filter)
+static std::shared_ptr<ObCountedVsagFilter> make_vsag_filter(float valid_ratio,
+                                                             FilterInterface *bitmap,
+                                                             bool reverse_filter)
 {
   if (bitmap == nullptr) {
     return nullptr;
@@ -433,6 +539,11 @@ int HnswIndexHandler::cal_distance_by_id(uint32_t len, uint32_t *dims, float *va
   query->NumElements(1)->SparseVectors(&sparse)->Owner(false);
   tl::expected<DatasetPtr, Error> result = index_->CalDistanceById(query, ids, count);
   if (result.has_value()) {
+    ObVsagQueryProfStats *vsag_prof = get_tl_vsag_query_prof_stats();
+    if (OB_NOT_NULL(vsag_prof) && count > 0) {
+      vsag_prof->cal_dist_call_cnt_++;
+      vsag_prof->cal_dist_vec_cnt_ += count;
+    }
     result.value()->Owner(false);
     dist = result.value()->GetDistances();
   } else {
@@ -448,6 +559,11 @@ int HnswIndexHandler::cal_distance_by_id(const float *vector,
   int ret = OB_SUCCESS;
   tl::expected<DatasetPtr, Error> result = index_->CalDistanceById(vector, ids, count);
   if (result.has_value()) {
+    ObVsagQueryProfStats *vsag_prof = get_tl_vsag_query_prof_stats();
+    if (OB_NOT_NULL(vsag_prof) && count > 0) {
+      vsag_prof->cal_dist_call_cnt_++;
+      vsag_prof->cal_dist_vec_cnt_ += count;
+    }
     result.value()->Owner(false);
     dist = result.value()->GetDistances();
   } else {
@@ -581,6 +697,7 @@ int HnswIndexHandler::knn_search(const vsag::DatasetPtr &query, int64_t topk,
   vsag::Allocator *vsag_allocator = nullptr;
   if (allocator != nullptr) vsag_allocator = static_cast<vsag::Allocator *>(allocator);
   tl::expected<std::shared_ptr<vsag::Dataset>, vsag::Error> result;
+  std::shared_ptr<ObCountedVsagFilter> counted_filter = nullptr;
   if (index_type_ == IPIVF_TYPE || index_type_ == IPIVF_SQ_TYPE) {
     std::shared_ptr<ObVasgFilter> vsag_filter = nullptr;
     if (bitmap != nullptr) {
@@ -590,10 +707,12 @@ int HnswIndexHandler::knn_search(const vsag::DatasetPtr &query, int64_t topk,
       if (OB_NOT_NULL(valid_vids)) {
         vsag_filter->set_valid_vid(valid_vids, valid_vids_count);
       }
+      counted_filter = vsag_filter;
     }
     result = index_->KnnSearch(query, topk, parameters, vsag_filter);
   } else {
-    std::shared_ptr<vsag::Filter> vsag_filter = make_vsag_filter(valid_ratio, bitmap, reverse_filter);
+    counted_filter = make_vsag_filter(valid_ratio, bitmap, reverse_filter);
+    std::shared_ptr<vsag::Filter> vsag_filter = counted_filter;
     vsag::SearchParam search_param(false, parameters,
                                  vsag_filter,
                                  vsag_allocator);
@@ -601,6 +720,17 @@ int HnswIndexHandler::knn_search(const vsag::DatasetPtr &query, int64_t topk,
       result = index_->KnnSearch(query, topk, search_param);
     } else {
       result = index_->KnnSearch(query, topk, search_param);
+    }
+  }
+  ObVsagQueryProfStats *vsag_prof = get_tl_vsag_query_prof_stats();
+  if (OB_NOT_NULL(vsag_prof)) {
+    vsag_prof->knn_call_cnt_++;
+    if (nullptr != counted_filter) {
+      vsag_prof->filter_check_cnt_ += counted_filter->get_check_cnt();
+      vsag_prof->filter_pass_cnt_ += counted_filter->get_pass_cnt();
+    }
+    if (result.has_value()) {
+      record_vsag_dataset_stats(result.value().get(), *vsag_prof);
     }
   }
   if (result.has_value()) {
@@ -627,7 +757,8 @@ int HnswIndexHandler::knn_search(const vsag::DatasetPtr &query, int64_t topk,
                                  bool is_last_search, void *allocator)
 {
   int ret = OB_SUCCESS;
-  std::shared_ptr<vsag::Filter> vsag_filter = make_vsag_filter(valid_ratio, bitmap, reverse_filter);
+  std::shared_ptr<ObCountedVsagFilter> counted_filter = make_vsag_filter(valid_ratio, bitmap, reverse_filter);
+  std::shared_ptr<vsag::Filter> vsag_filter = counted_filter;
   vsag::Allocator *vsag_allocator = nullptr;
   if (allocator != nullptr) vsag_allocator = static_cast<vsag::Allocator *>(allocator);
   vsag::IteratorContext *input_iter = static_cast<vsag::IteratorContext *>(iter_ctx);
@@ -635,6 +766,17 @@ int HnswIndexHandler::knn_search(const vsag::DatasetPtr &query, int64_t topk,
                                  vsag_filter,
                                  vsag_allocator, input_iter, is_last_search);
   tl::expected<std::shared_ptr<vsag::Dataset>, vsag::Error> result = index_->KnnSearch(query, topk, search_param);
+  ObVsagQueryProfStats *vsag_prof = get_tl_vsag_query_prof_stats();
+  if (OB_NOT_NULL(vsag_prof)) {
+    vsag_prof->knn_call_cnt_++;
+    if (nullptr != counted_filter) {
+      vsag_prof->filter_check_cnt_ += counted_filter->get_check_cnt();
+      vsag_prof->filter_pass_cnt_ += counted_filter->get_pass_cnt();
+    }
+    if (result.has_value()) {
+      record_vsag_dataset_stats(result.value().get(), *vsag_prof);
+    }
+  }
   // may be iter_ctx is alloc, but query failed.
   // so we need to store it always, and release by upper layer
   iter_ctx = search_param.iter_ctx;

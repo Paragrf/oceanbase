@@ -6,6 +6,7 @@
 #define USING_LOG_PREFIX SHARE
 
 #include "ob_plugin_vector_index_util.h"
+#include "ob_vec_prune_prof.h"
 #include "share/allocator/ob_shared_memory_allocator_mgr.h"
 #include "sql/engine/ob_exec_context.h"
 #include "sql/das/iter/ob_das_iter.h"
@@ -548,15 +549,22 @@ int ObPluginVectorIndexHelper::sort_merge_delta_and_snap_vids(
       LOG_WARN("fail to create vid hashset id set failed", KR(ret), K(hashset_size));
     } else {
       int64_t min_dist_idx = -1;
+      int64_t merge_cmp_cnt = 0;
       do {
         min_dist_idx = -1;
         float min_dist = 0.0f;
         for (int64_t i = 0; OB_SUCC(ret) && i < results.count(); ++i) {
           ObVsagQueryResult &result = *results.at(i);
           if (result.idx_ < result.total_) {
-            if (min_dist_idx == -1 || min_dist > result.distances_[result.idx_]) {
+            if (min_dist_idx == -1) {
               min_dist_idx = i;
               min_dist = result.distances_[result.idx_];
+            } else {
+              ++merge_cmp_cnt;
+              if (min_dist > result.distances_[result.idx_]) {
+                min_dist_idx = i;
+                min_dist = result.distances_[result.idx_];
+              }
             }
           }
         }
@@ -586,6 +594,10 @@ int ObPluginVectorIndexHelper::sort_merge_delta_and_snap_vids(
           }
         }
       } while (OB_SUCC(ret) && min_dist_idx >= 0 && res_num < total);
+      ObVecPruneProfStats *prof_stats = get_tl_vec_prune_prof_stats();
+      if (OB_NOT_NULL(prof_stats)) {
+        prof_stats->merge_cmp_cnt_ += merge_cmp_cnt;
+      }
     }
 
     if (OB_SUCC(ret)) {

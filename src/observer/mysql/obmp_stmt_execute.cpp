@@ -13,6 +13,7 @@
 #include "rpc/obmysql/packet/ompk_row.h"
 #include "observer/mysql/obsm_row.h"
 #include "share/ob_time_utility2.h"
+#include "share/vector_index/ob_vec_prune_sql_trace.h"
 #include "sql/ob_sql.h"
 #include "observer/omt/ob_tenant.h"
 #include "observer/mysql/ob_sync_plan_driver.h"
@@ -1495,6 +1496,7 @@ int ObMPStmtExecute::do_process(ObSQLSessionInfo &session,
                        || RETRY_TYPE_NONE != retry_ctrl_.get_retry_type());
     if (!is_ps_cursor()) {
       // ps cursor has already record after inner_open in spi
+      share::ObVecPruneSqlRequestGuard::log_at_sql_end(session, audit_record, need_retry);
       ObSQLUtils::handle_audit_record(need_retry, EXECUTE_PS_EXECUTE, session, ctx_.is_sensitive_);
     }
   }
@@ -1619,6 +1621,7 @@ int ObMPStmtExecute::do_process_single(ObSQLSessionInfo &session,
                                        bool &async_resp_used)
 {
   int ret = OB_SUCCESS;
+  share::ObVecPruneSqlRequestGuard vec_prune_request(session, "COM_STMT_EXECUTE");
   ObReqTimeGuard req_timeinfo_guard;
   // 每次执行不同sql都需要更新
   ctx_.self_add_plan_ = false;

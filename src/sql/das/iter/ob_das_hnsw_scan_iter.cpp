@@ -18,6 +18,7 @@
 #include "sql/das/ob_das_ir_define.h"
 #include "sql/das/iter/ob_das_func_data_iter.h"
 #include "share/vector_index/ob_vector_index_util.h"
+#include "share/vector_index/ob_vec_prune_sql_trace.h"
 #include "lib/utility/ob_sort.h"
 #include "share/config/ob_server_config.h"
 
@@ -578,6 +579,7 @@ int ObDASHNSWScanIter::calc_dis_by_vid(const ObObj& vid_obj, double &dis_value)
         LOG_WARN("failed to parse params.", K(ret));
       } else if (OB_FAIL(share::ObVectorIndexUtil::get_vec_dis_type_from_dis_algorithm(index_param.dist_algorithm_, vec_dis_type))) {
         LOG_WARN("failed to get vec dis type", K(ret));
+      } else if (OB_FALSE_IT(share::ObVecPruneSqlSearchGuard::add_das_dist_calc(1))) {
       } else if (OB_FAIL(ObExprVectorDistance::DisFunc<float>::distance_funcs[vec_dis_type](
                      embedded_data, query_data, embedded_size, dis_value))) {
         if (OB_ERR_NULL_VALUE == ret) {
@@ -1058,6 +1060,7 @@ int ObDASHNSWScanIter::recompute_exact_distances()
             if (raw_size != dim_) {
               ret = OB_ERR_INVALID_VECTOR_DIM;
               LOG_WARN("raw vector dim mismatch", K(ret), K(i), K(raw_size), K(dim_));
+            } else if (OB_FALSE_IT(share::ObVecPruneSqlSearchGuard::add_das_dist_calc(1))) {
             } else if (OB_FAIL(ObExprVectorDistance::DisFunc<float>::distance_funcs[vec_dis_type](
                            raw_data, query_data, raw_size, dis_value))) {
               if (OB_ERR_NULL_VALUE == ret) {
@@ -1158,6 +1161,7 @@ int ObDASHNSWScanIter::truncate_by_limit()
 int ObDASHNSWScanIter::process_adaptor_state(bool is_vectorized)
 {
   int ret = OB_SUCCESS;
+  ObVecPruneSqlSearchGuard vec_prune_search(exec_ctx_);
   // entry of hnsw scan iter, most hnsw scan should be finish within 1s
   ObCostGuard hnsw_total_cost_guard(nullptr,
                                     is_vectorized ? "hnsw_process_adaptor_state_total_vectorized"
