@@ -4535,6 +4535,29 @@ int ObLogicalOperator::check_has_temp_table_access(ObLogicalOperator *cur,
   return ret;
 }
 
+// Assign whole tablets to workers. The actual DOP can be lower than planned,
+// so the sort operator still checks its own task set before streaming rows.
+static bool can_affinitize_vector_topn(ObLogTableScan &scan, ObLogicalOperator *parent)
+{
+  bool eligible = false;
+  const ObVecIndexInfo *vec = scan.get_vector_index_info();
+  if (OB_NOT_NULL(parent) && LOG_SORT == parent->get_type() && OB_NOT_NULL(vec)
+      && vec->vec_index_without_filter() && vec->is_hnsw_vec_scan()
+      && !vec->is_hnsw_bq_scan() && !vec->is_ipivf_vec_scan() && !vec->is_hybrid_index
+      && scan.get_filter_exprs().empty() && scan.get_pushdown_filter_exprs().empty()
+      && OB_NOT_NULL(vec->topk_limit_expr_) && OB_ISNULL(vec->topk_offset_expr_)) {
+    const ObLogSort &sort = *static_cast<const ObLogSort *>(parent);
+    const ObIArray<OrderItem> &keys = sort.get_sort_keys();
+    eligible = OB_NOT_NULL(sort.get_topn_expr()) && !sort.is_fetch_with_ties()
+        && !sort.enable_pd_topn_filter()
+        && !sort.is_prefix_sort() && !sort.is_local_merge_sort() && !sort.is_part_sort()
+        && keys.count() == 1 && keys.at(0).is_ascending()
+        && OB_NOT_NULL(keys.at(0).expr_) && keys.at(0).expr_ == vec->sort_key_.expr_
+        && T_FUN_SYS_NEGATIVE_INNER_PRODUCT == keys.at(0).expr_->get_expr_type();
+  }
+  return eligible;
+}
+
 int ObLogicalOperator::allocate_granule_nodes_above(AllocGIContext &ctx)
 {
 	int ret = OB_SUCCESS;
@@ -4652,6 +4675,13 @@ int ObLogicalOperator::allocate_granule_nodes_above(AllocGIContext &ctx)
         if (ctx.is_force_partition() || partition_granule) {
           gi_op->add_flag(GI_FORCE_PARTITION_GRANULE);
         }
+      }
+
+      if (OB_SUCC(ret) && LOG_TABLE_SCAN == get_type() && get_parallel() > 1
+          && ctx.partition_count_ == get_parallel()
+          && gi_op->get_gi_flags() == GI_FORCE_PARTITION_GRANULE
+          && can_affinitize_vector_topn(*static_cast<ObLogTableScan *>(this), gi_op->get_parent())) {
+        gi_op->add_flag(GI_AFFINITIZE);
       }
 
       if (OB_SUCC(ret)) {
