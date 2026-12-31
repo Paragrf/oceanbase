@@ -79,7 +79,10 @@ public:
   }
 
 private:
+  static constexpr int64_t INVALID_STREAM_TOPN_CNT = -1;
+
   void reset();
+  int get_next_ordered_batch(const int64_t max_row_cnt);
   int sort_component_next_batch(const int64_t max_cnt);
   int get_int_value(const ObExpr *in_val, int64_t &out_val);
   int get_topn_count(int64_t &topn_cnt);
@@ -102,6 +105,7 @@ private:
   int64_t sort_row_count_;
   bool is_first_;
   int64_t ret_row_count_;
+  int64_t stream_topn_cnt_;
   ObTempRowStore sk_row_store_;
   ObTempRowStore addon_row_store_;
   ObTempRowStore::Iterator sk_row_iter_;

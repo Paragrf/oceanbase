@@ -8,3 +8,5 @@
 #sort_unittest(ob_sort_test)
 #sort_unittest(ob_merge_sort_test)
 #sort_unittest(test_sort_impl)
+
+sql_unittest(test_hnsw_topn)

@@ -202,6 +202,7 @@ ob_set_subtarget(ob_sql engine
   engine/recursive_cte/ob_search_method_op.cpp
   engine/sequence/ob_sequence_op.cpp
   engine/sort/ob_base_sort.cpp
+  engine/sort/ob_hnsw_topn.cpp
   engine/sort/ob_sort_basic_info.cpp
   engine/sort/ob_sort_op.cpp
   engine/sort/ob_sort_op_impl.cpp

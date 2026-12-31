@@ -8,8 +8,7 @@
 #include "sql/engine/sort/ob_sort_vec_op.h"
 #include "sql/engine/aggregate/ob_hash_groupby_op.h"
 #include "sql/engine/px/ob_px_util.h"
-#include "sql/engine/px/ob_granule_iterator_op.h"
-#include "sql/das/ob_das_vec_define.h"
+#include "sql/engine/sort/ob_hnsw_topn.h"
 #include "sql/engine/expr/ob_expr_topn_filter.h"
 #include "share/diagnosis/ob_runtime_profile.h"
 
@@ -33,8 +32,8 @@ OB_SERIALIZE_MEMBER((ObSortVecSpec, ObOpSpec), topn_expr_, topk_limit_expr_, top
 
 ObSortVecOp::ObSortVecOp(ObExecContext &ctx_, const ObOpSpec &spec, ObOpInput *input) :
   ObOperator(ctx_, spec, input), sort_op_provider_(op_monitor_info_), sort_row_count_(0),
-  is_first_(true), ret_row_count_(0), sk_row_store_(), addon_row_store_(), sk_row_iter_(),
-  addon_row_iter_()
+  is_first_(true), ret_row_count_(0), stream_topn_cnt_(INVALID_STREAM_TOPN_CNT),
+  sk_row_store_(), addon_row_store_(), sk_row_iter_(), addon_row_iter_()
 {}
 
 int ObSortVecOp::inner_rescan()
@@ -61,6 +60,7 @@ void ObSortVecOp::reset()
 {
   sort_row_count_ = 0;
   ret_row_count_ = 0;
+  stream_topn_cnt_ = INVALID_STREAM_TOPN_CNT;
   is_first_ = true;
   sk_row_iter_.reset();
   addon_row_iter_.reset();
@@ -435,76 +435,36 @@ int ObSortVecOp::init_sort(int64_t tenant_id, int64_t row_count, int64_t topn_cn
   return ret;
 }
 
-// Match the local KeepOrder lookup chain from create_vec_hnsw_lookup_tree.
-// Require the same distance expression as DAS, not a score computed after lookup.
-static bool has_ordered_hnsw_input(const ObTableScanSpec &scan, const ObExpr *key,
-                                    const ObSortFieldCollation &collation)
+int ObSortVecOp::get_next_ordered_batch(const int64_t max_row_cnt)
 {
-  bool ordered = false;
-  const ObDASBaseCtDef *def = scan.tsc_ctdef_.attach_spec_.attach_ctdef_;
-  if (OB_NOT_NULL(def) && !scan.is_global_index_back() && scan.filters_.empty()
-      && scan.tsc_ctdef_.scan_ctdef_.pd_expr_spec_.pushdown_filters_.empty()
-      && (DAS_OP_TABLE_LOOKUP == def->op_type_ || DAS_OP_INDEX_PROJ_LOOKUP == def->op_type_)
-      && def->children_cnt_ > 0) {
-    def = def->children_[0];
-    if (OB_NOT_NULL(def) && DAS_OP_IR_AUX_LOOKUP == def->op_type_ && def->children_cnt_ > 0) {
-      def = def->children_[0];
-    }
-    if (OB_NOT_NULL(def) && DAS_OP_SORT == def->op_type_ && def->children_cnt_ == 1
-        && OB_NOT_NULL(def->children_[0]) && DAS_OP_VEC_SCAN == def->children_[0]->op_type_) {
-      const ObDASSortCtDef &sort = *static_cast<const ObDASSortCtDef *>(def);
-      const ObDASVecAuxScanCtDef &vec = *static_cast<const ObDASVecAuxScanCtDef *>(def->children_[0]);
-      ordered = vec.is_hnsw() && share::VIAT_HNSW_BQ != vec.algorithm_type_
-          && vec.is_post_without_filter() && !vec.is_hybrid_
-          && OB_NOT_NULL(sort.limit_expr_) && OB_ISNULL(sort.offset_expr_)
-          && sort.sort_exprs_.count() == 1 && sort.sort_exprs_.at(0) == key
-          && sort.sort_collations_.count() == 1 && sort.sort_collations_.at(0).is_ascending_
-          && sort.sort_collations_.at(0).null_pos_ == collation.null_pos_;
-    }
+  int ret = OB_SUCCESS;
+  const ObBatchRows *rows = nullptr;
+  const int64_t remaining = stream_topn_cnt_ - ret_row_count_;
+  clear_evaluated_flag();
+  if (remaining <= 0) {
+    brs_.size_ = 0;
+    brs_.end_ = true;
+  } else if (OB_FAIL(child_->get_next_batch(std::min(max_row_cnt, remaining), rows))) {
+    LOG_WARN("failed to read ordered HNSW rows", K(ret));
+  } else if (OB_FAIL(brs_.copy(rows))) {
+    LOG_WARN("failed to copy ordered HNSW batch", K(ret));
+  } else {
+    sort_row_count_ += brs_.all_rows_active_
+        ? brs_.size_
+        : brs_.size_ - brs_.skip_->accumulate_bit_cnt(brs_.size_);
+    ret_row_count_ = ObHnswTopNUtil::trim_batch(brs_, sort_row_count_, stream_topn_cnt_);
   }
-  return ordered;
-}
-
-static bool can_stream_vector_topn(const ObSortVecSpec &sort, ObOperator *child)
-{
-  bool can_stream = false;
-  if (OB_NOT_NULL(sort.topn_expr_) && !sort.is_fetch_with_ties_ && !sort.enable_pd_topn_filter()
-      && !sort.prescan_enabled_ && !sort.is_local_merge_sort_ && sort.prefix_pos_ == 0
-      && sort.part_cnt_ == 0 && sort.sk_collations_.count() == 1
-      && sort.sk_collations_.at(0).is_ascending_ && sort.sk_collations_.at(0).field_idx_ == 0
-      && !sort.sk_exprs_.empty() && OB_NOT_NULL(sort.sk_exprs_.at(0))
-      && T_FUN_SYS_NEGATIVE_INNER_PRODUCT == sort.sk_exprs_.at(0)->type_
-      && OB_NOT_NULL(child) && PHY_GRANULE_ITERATOR == child->get_spec().type_
-      && child->get_child_cnt() == 1 && OB_NOT_NULL(child->get_child())
-      && PHY_TABLE_SCAN == child->get_child()->get_spec().type_) {
-    const ObGranuleIteratorSpec &gi = static_cast<const ObGranuleIteratorSpec &>(child->get_spec());
-    const ObGIOpInput *input = static_cast<const ObGIOpInput *>(child->get_input());
-    const ObTableScanSpec &scan = static_cast<const ObTableScanSpec &>(child->get_child()->get_spec());
-    if (gi.get_gi_flags() == (GI_FORCE_PARTITION_GRANULE | GI_AFFINITIZE)
-        && !gi.enable_adaptive_task_splitting_ && OB_NOT_NULL(input) && OB_NOT_NULL(input->pump_)
-        && has_ordered_hnsw_input(scan, sort.sk_exprs_.at(0), sort.sk_collations_.at(0))) {
-      const GITaskArrayMap &tasks = input->pump_->get_task_array_map();
-      const int64_t worker = input->worker_id_;
-      // Affinity splitters populate the worker's array directly. Neither the
-      // planned DOP nor the shared pool's task_count_ proves a single stream.
-      if (tasks.count() == 1 && tasks.at(0).tsc_op_id_ == scan.id_) {
-        const ObGITaskArray &sets = tasks.at(0).taskset_array_;
-        can_stream = worker >= 0 && worker < sets.count()
-            && sets.at(worker).gi_task_set_.count() == 1;
-      }
-    }
-  }
-  return can_stream;
+  return ret;
 }
 
 int ObSortVecOp::inner_get_next_batch(const int64_t max_row_cnt)
 {
   int ret = OB_SUCCESS;
-  int64_t topn_cnt = INT64_MAX;
   if (is_first_) {
-    is_first_ = false;
+    int64_t topn_cnt = INT64_MAX;
     int64_t row_count = MY_SPEC.rows_;
     const int64_t tenant_id = ctx_.get_my_session()->get_effective_tenant_id();
+    is_first_ = false;
     if (OB_FAIL(ObPxEstimateSizeUtil::get_px_size(&ctx_, MY_SPEC.px_est_size_factor_, MY_SPEC.rows_,
                                                   row_count))) {
       LOG_WARN("failed to get px size", K(ret));
@@ -513,7 +473,8 @@ int ObSortVecOp::inner_get_next_batch(const int64_t max_row_cnt)
     } else if (topn_cnt <= 0) {
       brs_.end_ = true;
       brs_.size_ = 0;
-    } else if (can_stream_vector_topn(MY_SPEC, child_)) {
+    } else if (ObHnswTopNUtil::can_stream_vector_topn(MY_SPEC, child_)) {
+      stream_topn_cnt_ = topn_cnt;
       LOG_TRACE("stream ordered HNSW topn", K(topn_cnt), K(MY_SPEC.id_));
     } else if (OB_FAIL(init_sort(tenant_id, row_count, topn_cnt))) {
       LOG_WARN("failed to init batch sort", K(ret));
@@ -522,31 +483,8 @@ int ObSortVecOp::inner_get_next_batch(const int64_t max_row_cnt)
     }
   }
 
-  // A streaming scan leaves the provider uninitialized until reset/rescan.
-  if (OB_SUCC(ret) && !brs_.end_ && !sort_op_provider_.is_inited()) {
-    const ObBatchRows *rows = nullptr;
-    clear_evaluated_flag();
-    if (INT64_MAX == topn_cnt && OB_FAIL(get_topn_count(topn_cnt))) {
-      LOG_WARN("failed to get streaming topn count", K(ret));
-    } else if (ret_row_count_ >= topn_cnt) {
-      brs_.size_ = 0;
-      brs_.end_ = true;
-    } else if (OB_FAIL(child_->get_next_batch(
-                   std::min(max_row_cnt, topn_cnt - ret_row_count_), rows))) {
-      LOG_WARN("failed to read ordered HNSW rows", K(ret));
-    } else if (OB_FAIL(brs_.copy(rows))) {
-      LOG_WARN("failed to copy ordered HNSW batch", K(ret));
-    } else {
-      sort_row_count_ += brs_.size_ - brs_.skip_->accumulate_bit_cnt(brs_.size_);
-      // A child may overproduce on the last batch. Count only active rows.
-      ret_row_count_ = sort_row_count_;
-      while (ret_row_count_ > topn_cnt) {
-        --brs_.size_;
-        if (!brs_.skip_->at(brs_.size_)) {
-          --ret_row_count_;
-        }
-      }
-    }
+  if (OB_SUCC(ret) && !brs_.end_ && INVALID_STREAM_TOPN_CNT != stream_topn_cnt_) {
+    ret = get_next_ordered_batch(max_row_cnt);
   } else if (OB_SUCC(ret) && !brs_.end_) {
     clear_evaluated_flag();
     if (OB_FAIL(sort_component_next_batch(std::min(max_row_cnt, MY_SPEC.max_batch_size_)))) {
